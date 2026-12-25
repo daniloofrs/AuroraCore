@@ -71,14 +71,18 @@ fn command_to_request(cmd: &CliCommand) -> IpcRequest {
         CliCommand::SetTcc(offset) => IpcRequest::SetTccOffset(*offset),
         CliCommand::SetBoost(enable) => IpcRequest::SetIntelBoost(*enable),
         CliCommand::SetMux(enable) => IpcRequest::SetMuxSwitch(*enable),
-        CliCommand::ProfileAdd { exe, ac_mode, .. } => {
-            IpcRequest::UpsertGameRule(GameProfileRule {
-                exe_name: exe.clone(),
-                thermal_mode: *ac_mode,
-                g_mode: *ac_mode == ThermalMode::GMode,
-                enabled: true,
-            })
-        }
+        CliCommand::ProfileAdd {
+            exe,
+            ac_mode,
+            dc_mode,
+            ..
+        } => IpcRequest::UpsertGameRule(GameProfileRule {
+            exe_name: exe.clone(),
+            thermal_mode: *ac_mode,
+            dc_mode: Some(*dc_mode),
+            g_mode: *ac_mode == ThermalMode::GMode,
+            enabled: true,
+        }),
         CliCommand::ProfileRemove(exe) => IpcRequest::RemoveGameRule(exe.clone()),
     }
 }
@@ -161,9 +165,13 @@ fn format_profiles(rules: &[GameProfileRule]) -> String {
     }
     let mut out = String::new();
     for rule in rules {
+        let dc_label = rule
+            .dc_mode
+            .map(|m| format!("{m:?}"))
+            .unwrap_or_else(|| "auto".to_string());
         let _ = writeln!(
             out,
-            "{}\tmode={:?}\tg_mode={}\tenabled={}",
+            "{}\tac_mode={:?}\tdc_mode={dc_label}\tg_mode={}\tenabled={}",
             rule.exe_name, rule.thermal_mode, rule.g_mode, rule.enabled
         );
     }
@@ -213,6 +221,7 @@ mod tests {
             IpcRequest::UpsertGameRule(GameProfileRule {
                 exe_name: "game.exe".into(),
                 thermal_mode: ThermalMode::GMode,
+                dc_mode: Some(ThermalMode::UsttCool),
                 g_mode: true,
                 enabled: true,
             })

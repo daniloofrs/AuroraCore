@@ -3,12 +3,16 @@ use auroracore_hw::curve::{
     CurveDecision, FanControlMode, FanCurveEvaluator, DEFAULT_EMERGENCY_TEMP_C,
 };
 use auroracore_hw::model::{HardwareSnapshot, ThermalMode};
-use auroracore_ipc::config::{AuroraConfig, FanConfigEntry, DEFAULT_CONFIG_PATH};
+use auroracore_ipc::config::{
+    AuroraConfig, FanConfigEntry, DEFAULT_CONFIG_PATH, MAX_CURVE_POINTS, MAX_FANS,
+};
 use auroracore_ipc::messages::{IpcRequest, IpcResponse, ServiceStatus};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+
+const MAX_CONSECUTIVE_POLL_FAILURES: u32 = 3;
 
 /// Resolves the runtime configuration path (`%ProgramData%\AuroraCore\config.toml`),
 /// falling back to [`DEFAULT_CONFIG_PATH`].
@@ -29,12 +33,16 @@ struct CoordinatorState {
     active_game: Option<String>,
     evaluators: HashMap<u8, FanCurveEvaluator>,
     fixed_applied: HashMap<u8, u8>,
+    poll_failures: u32,
 }
 
 /// Coordinates hardware thermal modes, custom fan curves, game profiles, AC/DC transitions,
 /// and IPC requests for the AuroraCore service.
+///
+/// Lock ordering invariant: ALWAYS acquire `write_lock` before `state`.
 pub struct ServiceCoordinator<H: HardwareBackend> {
     backend: H,
+    write_lock: Mutex<()>,
     state: Mutex<CoordinatorState>,
     shutting_down: AtomicBool,
 }
@@ -42,15 +50,17 @@ pub struct ServiceCoordinator<H: HardwareBackend> {
 impl<H: HardwareBackend> ServiceCoordinator<H> {
     /// Creates a new [`ServiceCoordinator`] and builds initial fan curve evaluators from `config`.
     pub fn new(backend: H, config: AuroraConfig, config_path: PathBuf, is_on_ac: bool) -> Self {
-        let active_mode = if is_on_ac {
+        let raw_mode = if is_on_ac {
             config.ac_default_mode
         } else {
             config.dc_default_mode
         };
+        let active_mode = resolve_mode_for_hardware(backend.supported_modes(), raw_mode);
         let evaluators = build_evaluators(&config.fans);
 
         Self {
             backend,
+            write_lock: Mutex::new(()),
             state: Mutex::new(CoordinatorState {
                 config,
                 config_path,
@@ -61,9 +71,14 @@ impl<H: HardwareBackend> ServiceCoordinator<H> {
                 active_game: None,
                 evaluators,
                 fixed_applied: HashMap::new(),
+                poll_failures: 0,
             }),
             shutting_down: AtomicBool::new(false),
         }
+    }
+
+    fn resolve_mode(&self, mode: ThermalMode) -> ThermalMode {
+        resolve_mode_for_hardware(self.backend.supported_modes(), mode)
     }
 
     /// Returns a reference to the underlying hardware backend.
@@ -81,6 +96,10 @@ impl<H: HardwareBackend> ServiceCoordinator<H> {
 
     /// Applies startup hardware settings from persisted configuration (TCC, Intel Boost, MUX, default mode).
     pub fn apply_initial_config(&self) {
+        let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
         let (mode, tcc, intel_boost, mux) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             (
@@ -91,7 +110,7 @@ impl<H: HardwareBackend> ServiceCoordinator<H> {
             )
         };
 
-        let _ = self.backend.apply_thermal_mode(mode);
+        let _ = self.backend.apply_thermal_mode(self.resolve_mode(mode));
         if tcc > 0 {
             let _ = self.backend.set_tcc_offset(tcc);
         }
@@ -106,24 +125,38 @@ impl<H: HardwareBackend> ServiceCoordinator<H> {
     /// Handles a single IPC request from a client and returns an [`IpcResponse`].
     pub fn handle_request(&self, req: IpcRequest) -> IpcResponse {
         match req {
-            IpcRequest::Ping => IpcResponse::Pong,
-            IpcRequest::GetStatus => self.handle_get_status(),
-            IpcRequest::SetThermalMode(mode) => self.handle_set_thermal_mode(mode),
+            IpcRequest::Ping => return IpcResponse::Pong,
+            IpcRequest::GetStatus => return self.handle_get_status(),
+            _ => {}
+        }
+
+        let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.shutting_down.load(Ordering::Acquire) {
+            return IpcResponse::Error("service is shutting down".to_string());
+        }
+
+        match req {
+            IpcRequest::SetThermalMode(mode) => self.handle_set_thermal_mode_locked(mode),
+            IpcRequest::SetDefaultMode { ac, mode } => {
+                self.handle_set_default_mode_locked(ac, mode)
+            }
             IpcRequest::ToggleGMode => {
                 let target = {
                     let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     !guard.g_mode_active
                 };
-                self.handle_set_g_mode(target)
+                self.handle_set_g_mode_locked(target)
             }
-            IpcRequest::SetGMode(enable) => self.handle_set_g_mode(enable),
-            IpcRequest::SetFanConfig(entry) => self.handle_set_fan_config(entry),
-            IpcRequest::SetTccOffset(offset) => self.handle_set_tcc_offset(offset),
-            IpcRequest::SetIntelBoost(enable) => self.handle_set_intel_boost(enable),
-            IpcRequest::SetMuxSwitch(enable) => self.handle_set_mux_switch(enable),
+            IpcRequest::SetGMode(enable) => self.handle_set_g_mode_locked(enable),
+            IpcRequest::SetFanConfig(entry) => self.handle_set_fan_config_locked(entry),
+            IpcRequest::SetTccOffset(offset) => self.handle_set_tcc_offset_locked(offset),
+            IpcRequest::SetIntelBoost(enable) => self.handle_set_intel_boost_locked(enable),
+            IpcRequest::SetMuxSwitch(enable) => self.handle_set_mux_switch_locked(enable),
             IpcRequest::UpsertGameRule(rule) => {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                guard.config.upsert_game_rule(rule);
+                if let Err(err) = guard.config.upsert_game_rule(rule) {
+                    return IpcResponse::Error(err.to_string());
+                }
                 save_config_response(&guard.config, &guard.config_path)
             }
             IpcRequest::RemoveGameRule(exe_name) => {
@@ -131,18 +164,21 @@ impl<H: HardwareBackend> ServiceCoordinator<H> {
                 guard.config.remove_game_rule(&exe_name);
                 save_config_response(&guard.config, &guard.config_path)
             }
+            IpcRequest::Ping | IpcRequest::GetStatus => unreachable!(),
         }
     }
 
     /// Evaluates running processes for game profile overrides and, when in [`ThermalMode::Custom`],
     /// polls temperatures, checks the 95 °C emergency failsafe, and updates fan offsets.
     pub fn tick(&self, running_exes: &[String]) {
-        if self.shutting_down.load(Ordering::SeqCst) {
+        let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.shutting_down.load(Ordering::Acquire) {
             return;
         }
 
         let mode_to_apply: Option<ThermalMode>;
         let run_custom_loop: bool;
+        let supported = self.backend.supported_modes();
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let matched_rule = guard
@@ -164,11 +200,13 @@ impl<H: HardwareBackend> ServiceCoordinator<H> {
                         .as_deref()
                         .is_none_or(|prev| !prev.eq_ignore_ascii_case(&rule.exe_name));
                     if game_changed {
-                        let target = effective_game_mode(
+                        let raw_target = effective_game_mode(
                             rule.thermal_mode,
+                            rule.dc_mode,
                             rule.g_mode,
                             guard.is_on_ac,
                         );
+                        let target = resolve_mode_for_hardware(supported, raw_target);
                         guard.active_game = Some(rule.exe_name);
                         mode_to_apply = apply_state_mode(&mut guard, target);
                     } else {
@@ -177,7 +215,8 @@ impl<H: HardwareBackend> ServiceCoordinator<H> {
                 }
                 None => {
                     if guard.active_game.take().is_some() {
-                        let target = default_mode_for_power(&guard.config, guard.is_on_ac);
+                        let raw_target = default_mode_for_power(&guard.config, guard.is_on_ac);
+                        let target = resolve_mode_for_hardware(supported, raw_target);
                         mode_to_apply = apply_state_mode(&mut guard, target);
                     } else {
                         mode_to_apply = None;
@@ -185,8 +224,7 @@ impl<H: HardwareBackend> ServiceCoordinator<H> {
                 }
             }
 
-            run_custom_loop =
-                mode_to_apply.unwrap_or(guard.active_mode) == ThermalMode::Custom;
+            run_custom_loop = mode_to_apply.unwrap_or(guard.active_mode) == ThermalMode::Custom;
         }
 
         if let Some(mode) = mode_to_apply {
@@ -194,28 +232,30 @@ impl<H: HardwareBackend> ServiceCoordinator<H> {
         }
 
         if run_custom_loop {
-            self.evaluate_custom_fans();
+            self.evaluate_custom_fans_locked();
         }
     }
 
     /// Updates AC/DC power state and immediately switches to the appropriate game or default mode.
     pub fn on_power_ac_dc(&self, on_ac: bool) {
-        if self.shutting_down.load(Ordering::SeqCst) {
+        let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.shutting_down.load(Ordering::Acquire) {
             return;
         }
 
+        let supported = self.backend.supported_modes();
         let mode_to_apply = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.is_on_ac = on_ac;
 
-            let target = if let Some(ref active_exe) = guard.active_game {
+            let raw_target = if let Some(ref active_exe) = guard.active_game {
                 if let Some(rule) = guard
                     .config
                     .game_rules
                     .iter()
                     .find(|r| r.enabled && r.exe_name.eq_ignore_ascii_case(active_exe))
                 {
-                    effective_game_mode(rule.thermal_mode, rule.g_mode, on_ac)
+                    effective_game_mode(rule.thermal_mode, rule.dc_mode, rule.g_mode, on_ac)
                 } else {
                     default_mode_for_power(&guard.config, on_ac)
                 }
@@ -223,6 +263,7 @@ impl<H: HardwareBackend> ServiceCoordinator<H> {
                 default_mode_for_power(&guard.config, on_ac)
             };
 
+            let target = resolve_mode_for_hardware(supported, raw_target);
             apply_state_mode(&mut guard, target)
         };
 
@@ -233,7 +274,8 @@ impl<H: HardwareBackend> ServiceCoordinator<H> {
 
     /// Re-applies the active thermal mode and resets curve state after system suspend/resume.
     pub fn on_system_resume(&self) {
-        if self.shutting_down.load(Ordering::SeqCst) {
+        let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.shutting_down.load(Ordering::Acquire) {
             return;
         }
 
@@ -243,26 +285,32 @@ impl<H: HardwareBackend> ServiceCoordinator<H> {
                 eval.reset();
             }
             guard.fixed_applied.clear();
+            guard.poll_failures = 0;
             guard.active_mode
         };
 
-        let _ = self.backend.apply_thermal_mode(active_mode);
+        let _ = self
+            .backend
+            .apply_thermal_mode(self.resolve_mode(active_mode));
     }
 
     /// Restores [`ThermalMode::UsttBalanced`] on service stop or drop.
     pub fn shutdown(&self) {
-        if self.shutting_down.swap(true, Ordering::SeqCst) {
+        let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.shutting_down.swap(true, Ordering::AcqRel) {
             return;
         }
 
+        let target = self.resolve_mode(ThermalMode::UsttBalanced);
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.active_mode = ThermalMode::UsttBalanced;
+            guard.active_mode = target;
             guard.g_mode_active = false;
             guard.g_mode_prev_mode = None;
+            guard.poll_failures = 0;
         }
 
-        let _ = self.backend.apply_thermal_mode(ThermalMode::UsttBalanced);
+        let _ = self.backend.apply_thermal_mode(target);
     }
 
     fn handle_get_status(&self) -> IpcResponse {
@@ -283,14 +331,15 @@ impl<H: HardwareBackend> ServiceCoordinator<H> {
         })
     }
 
-    fn handle_set_thermal_mode(&self, mode: ThermalMode) -> IpcResponse {
-        if let Err(err) = self.backend.apply_thermal_mode(mode) {
+    fn handle_set_thermal_mode_locked(&self, mode: ThermalMode) -> IpcResponse {
+        let resolved = self.resolve_mode(mode);
+        if let Err(err) = self.backend.apply_thermal_mode(resolved) {
             return IpcResponse::Error(err.to_string());
         }
 
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if mode == ThermalMode::GMode {
-            if !guard.g_mode_active {
+        if resolved == ThermalMode::GMode {
+            if !guard.g_mode_active && guard.active_mode != ThermalMode::GMode {
                 guard.g_mode_prev_mode = Some(guard.active_mode);
             }
             guard.g_mode_active = true;
@@ -298,9 +347,10 @@ impl<H: HardwareBackend> ServiceCoordinator<H> {
             guard.g_mode_active = false;
             guard.g_mode_prev_mode = None;
         }
-        guard.active_mode = mode;
+        guard.active_mode = resolved;
+        guard.poll_failures = 0;
 
-        if mode == ThermalMode::Custom {
+        if resolved == ThermalMode::Custom {
             for eval in guard.evaluators.values_mut() {
                 eval.reset();
             }
@@ -310,7 +360,18 @@ impl<H: HardwareBackend> ServiceCoordinator<H> {
         IpcResponse::Ok
     }
 
-    fn handle_set_g_mode(&self, enable: bool) -> IpcResponse {
+    fn handle_set_default_mode_locked(&self, ac: bool, mode: ThermalMode) -> IpcResponse {
+        let resolved = self.resolve_mode(mode);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if ac {
+            guard.config.ac_default_mode = resolved;
+        } else {
+            guard.config.dc_default_mode = resolved;
+        }
+        save_config_response(&guard.config, &guard.config_path)
+    }
+
+    fn handle_set_g_mode_locked(&self, enable: bool) -> IpcResponse {
         let target_mode = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if enable == guard.g_mode_active {
@@ -319,9 +380,10 @@ impl<H: HardwareBackend> ServiceCoordinator<H> {
             if enable {
                 ThermalMode::GMode
             } else {
-                guard
+                let raw = guard
                     .g_mode_prev_mode
-                    .unwrap_or_else(|| default_mode_for_power(&guard.config, guard.is_on_ac))
+                    .unwrap_or_else(|| default_mode_for_power(&guard.config, guard.is_on_ac));
+                self.resolve_mode(raw)
             }
         };
 
@@ -330,8 +392,11 @@ impl<H: HardwareBackend> ServiceCoordinator<H> {
         }
 
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.poll_failures = 0;
         if enable {
-            guard.g_mode_prev_mode = Some(guard.active_mode);
+            if guard.active_mode != ThermalMode::GMode {
+                guard.g_mode_prev_mode = Some(guard.active_mode);
+            }
             guard.g_mode_active = true;
             guard.active_mode = ThermalMode::GMode;
         } else {
@@ -349,40 +414,73 @@ impl<H: HardwareBackend> ServiceCoordinator<H> {
         IpcResponse::Ok
     }
 
-    fn handle_set_fan_config(&self, entry: FanConfigEntry) -> IpcResponse {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-
-        match &entry.mode {
+    fn handle_set_fan_config_locked(&self, entry: FanConfigEntry) -> IpcResponse {
+        let new_eval = match &entry.mode {
             FanControlMode::Curve { points } => {
+                if points.len() > MAX_CURVE_POINTS {
+                    return IpcResponse::Error(format!(
+                        "fan {} curve points count {} exceeds maximum of {MAX_CURVE_POINTS}",
+                        entry.fan_id,
+                        points.len()
+                    ));
+                }
                 match FanCurveEvaluator::new(entry.fan_id, points.clone(), entry.hysteresis_percent)
                 {
-                    Ok(eval) => {
-                        guard.evaluators.insert(entry.fan_id, eval);
-                    }
+                    Ok(eval) => Some(eval),
                     Err(err) => return IpcResponse::Error(err.to_string()),
                 }
             }
-            FanControlMode::Auto | FanControlMode::Fixed { .. } => {
+            FanControlMode::Auto | FanControlMode::Fixed { .. } => None,
+        };
+
+        let needs_custom_switch = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let already_exists = guard.config.fans.iter().any(|f| f.fan_id == entry.fan_id);
+            if !already_exists && guard.config.fans.len() >= MAX_FANS {
+                return IpcResponse::Error(format!(
+                    "cannot add fan {}: maximum of {MAX_FANS} fans reached",
+                    entry.fan_id
+                ));
+            }
+            !matches!(entry.mode, FanControlMode::Auto) && guard.active_mode != ThermalMode::Custom
+        };
+
+        if needs_custom_switch {
+            if let Err(err) = self.backend.apply_thermal_mode(ThermalMode::Custom) {
+                return IpcResponse::Error(err.to_string());
+            }
+        }
+
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if needs_custom_switch {
+            guard.active_mode = ThermalMode::Custom;
+            guard.g_mode_active = false;
+            guard.g_mode_prev_mode = None;
+            guard.poll_failures = 0;
+            for eval in guard.evaluators.values_mut() {
+                eval.reset();
+            }
+            guard.fixed_applied.clear();
+        }
+
+        match new_eval {
+            Some(eval) => {
+                guard.evaluators.insert(entry.fan_id, eval);
+            }
+            None => {
                 guard.evaluators.remove(&entry.fan_id);
             }
         }
         guard.fixed_applied.remove(&entry.fan_id);
 
-        if let Some(existing) = guard
-            .config
-            .fans
-            .iter_mut()
-            .find(|f| f.fan_id == entry.fan_id)
-        {
-            *existing = entry;
-        } else {
-            guard.config.fans.push(entry);
+        if let Err(err) = guard.config.upsert_fan_config(entry) {
+            return IpcResponse::Error(err.to_string());
         }
 
         save_config_response(&guard.config, &guard.config_path)
     }
 
-    fn handle_set_tcc_offset(&self, offset: u8) -> IpcResponse {
+    fn handle_set_tcc_offset_locked(&self, offset: u8) -> IpcResponse {
         if let Err(err) = self.backend.set_tcc_offset(offset) {
             return IpcResponse::Error(err.to_string());
         }
@@ -391,7 +489,7 @@ impl<H: HardwareBackend> ServiceCoordinator<H> {
         save_config_response(&guard.config, &guard.config_path)
     }
 
-    fn handle_set_intel_boost(&self, enable: bool) -> IpcResponse {
+    fn handle_set_intel_boost_locked(&self, enable: bool) -> IpcResponse {
         if let Err(err) = self.backend.set_intel_boost(enable) {
             return IpcResponse::Error(err.to_string());
         }
@@ -400,7 +498,7 @@ impl<H: HardwareBackend> ServiceCoordinator<H> {
         save_config_response(&guard.config, &guard.config_path)
     }
 
-    fn handle_set_mux_switch(&self, enable: bool) -> IpcResponse {
+    fn handle_set_mux_switch_locked(&self, enable: bool) -> IpcResponse {
         if let Err(err) = self.backend.set_mux_switch(enable) {
             return IpcResponse::Error(err.to_string());
         }
@@ -409,9 +507,35 @@ impl<H: HardwareBackend> ServiceCoordinator<H> {
         save_config_response(&guard.config, &guard.config_path)
     }
 
-    fn evaluate_custom_fans(&self) {
-        let Ok(snapshot) = self.backend.poll_snapshot() else {
-            return;
+    fn evaluate_custom_fans_locked(&self) {
+        let snapshot = match self.backend.poll_snapshot() {
+            Ok(snap) => {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.poll_failures = 0;
+                snap
+            }
+            Err(_) => {
+                let should_restore = {
+                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.poll_failures = guard.poll_failures.saturating_add(1);
+                    guard.poll_failures >= MAX_CONSECUTIVE_POLL_FAILURES
+                };
+                if should_restore {
+                    let target = self.resolve_mode(ThermalMode::UsttBalanced);
+                    if self.backend.apply_thermal_mode(target).is_ok() {
+                        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.active_mode = target;
+                        guard.g_mode_active = false;
+                        guard.g_mode_prev_mode = None;
+                        guard.poll_failures = 0;
+                        for eval in guard.evaluators.values_mut() {
+                            eval.reset();
+                        }
+                        guard.fixed_applied.clear();
+                    }
+                }
+                return;
+            }
         };
 
         if snapshot
@@ -419,11 +543,12 @@ impl<H: HardwareBackend> ServiceCoordinator<H> {
             .iter()
             .any(|s| s.temp_c >= DEFAULT_EMERGENCY_TEMP_C)
         {
-            self.trigger_emergency_full_speed();
+            self.trigger_emergency_full_speed_locked();
             return;
         }
 
-        let mut pending_offsets: Vec<(u8, u8)> = Vec::new();
+        // (fan_id, percent, is_fixed)
+        let mut pending_offsets: Vec<(u8, u8, bool)> = Vec::new();
         let mut emergency = false;
 
         {
@@ -443,8 +568,7 @@ impl<H: HardwareBackend> ServiceCoordinator<H> {
                     FanControlMode::Fixed { percent } => {
                         let clamped = percent.min(100);
                         if guard.fixed_applied.get(&entry.fan_id).copied() != Some(clamped) {
-                            guard.fixed_applied.insert(entry.fan_id, clamped);
-                            pending_offsets.push((entry.fan_id, clamped));
+                            pending_offsets.push((entry.fan_id, clamped, true));
                         }
                     }
                     FanControlMode::Curve { .. } => {
@@ -452,7 +576,7 @@ impl<H: HardwareBackend> ServiceCoordinator<H> {
                             match eval.evaluate(temp_c) {
                                 CurveDecision::Hold => {}
                                 CurveDecision::SetOffset(pct) => {
-                                    pending_offsets.push((entry.fan_id, pct));
+                                    pending_offsets.push((entry.fan_id, pct, false));
                                 }
                                 CurveDecision::EmergencyFullSpeed => {
                                     emergency = true;
@@ -466,33 +590,72 @@ impl<H: HardwareBackend> ServiceCoordinator<H> {
         }
 
         if emergency {
-            self.trigger_emergency_full_speed();
+            self.trigger_emergency_full_speed_locked();
             return;
         }
 
-        for (fan_id, pct) in pending_offsets {
-            let _ = self.backend.set_fan_offset(fan_id, pct);
+        for (fan_id, pct, is_fixed) in pending_offsets {
+            let applied = self.backend.set_fan_offset(fan_id, pct).is_ok();
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if applied {
+                if is_fixed {
+                    guard.fixed_applied.insert(fan_id, pct);
+                }
+            } else if is_fixed {
+                guard.fixed_applied.remove(&fan_id);
+            } else if let Some(eval) = guard.evaluators.get_mut(&fan_id) {
+                eval.reset();
+            }
         }
     }
 
-    fn trigger_emergency_full_speed(&self) {
-        {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.active_mode = ThermalMode::UsttFullSpeed;
-            guard.g_mode_active = false;
-            guard.g_mode_prev_mode = None;
-            for eval in guard.evaluators.values_mut() {
-                eval.reset();
+    fn trigger_emergency_full_speed_locked(&self) {
+        let target = self.resolve_mode(ThermalMode::UsttFullSpeed);
+        match self.backend.apply_thermal_mode(target) {
+            Ok(()) => {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.active_mode = target;
+                guard.g_mode_active = false;
+                guard.g_mode_prev_mode = None;
+                guard.poll_failures = 0;
+                for eval in guard.evaluators.values_mut() {
+                    eval.reset();
+                }
+                guard.fixed_applied.clear();
             }
-            guard.fixed_applied.clear();
+            Err(_) => {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.active_mode = ThermalMode::Custom;
+                for eval in guard.evaluators.values_mut() {
+                    eval.reset();
+                }
+                guard.fixed_applied.clear();
+            }
         }
-        let _ = self.backend.apply_thermal_mode(ThermalMode::UsttFullSpeed);
     }
 }
 
 impl<H: HardwareBackend> Drop for ServiceCoordinator<H> {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+fn resolve_mode_for_hardware(supported_modes: &[ThermalMode], mode: ThermalMode) -> ThermalMode {
+    if supported_modes.contains(&mode) {
+        return mode;
+    }
+    let mapped = match mode {
+        ThermalMode::Quiet => ThermalMode::UsttQuiet,
+        ThermalMode::Balanced => ThermalMode::UsttBalanced,
+        ThermalMode::Performance => ThermalMode::UsttPerformance,
+        ThermalMode::FullSpeed => ThermalMode::UsttFullSpeed,
+        other => return other,
+    };
+    if supported_modes.contains(&mapped) {
+        mapped
+    } else {
+        mode
     }
 }
 
@@ -504,7 +667,12 @@ fn default_mode_for_power(config: &AuroraConfig, is_on_ac: bool) -> ThermalMode 
     }
 }
 
-fn effective_game_mode(thermal_mode: ThermalMode, g_mode: bool, is_on_ac: bool) -> ThermalMode {
+fn effective_game_mode(
+    thermal_mode: ThermalMode,
+    dc_mode: Option<ThermalMode>,
+    g_mode: bool,
+    is_on_ac: bool,
+) -> ThermalMode {
     let ac_target = if g_mode {
         ThermalMode::GMode
     } else {
@@ -512,6 +680,9 @@ fn effective_game_mode(thermal_mode: ThermalMode, g_mode: bool, is_on_ac: bool) 
     };
     if is_on_ac {
         return ac_target;
+    }
+    if let Some(dc) = dc_mode {
+        return dc;
     }
 
     match ac_target {
@@ -533,6 +704,7 @@ fn apply_state_mode(guard: &mut CoordinatorState, target: ThermalMode) -> Option
     if !guard.g_mode_active {
         guard.g_mode_prev_mode = None;
     }
+    guard.poll_failures = 0;
     if target == ThermalMode::Custom {
         for eval in guard.evaluators.values_mut() {
             eval.reset();
@@ -593,6 +765,9 @@ mod tests {
         sensors: Mutex<Vec<SensorReading>>,
         applied_modes: Mutex<Vec<ThermalMode>>,
         fan_offsets: Mutex<Vec<(u8, u8)>>,
+        fail_apply_mode: Mutex<bool>,
+        fail_fan_offset: Mutex<bool>,
+        fail_poll: Mutex<bool>,
     }
 
     impl MockBackend {
@@ -618,6 +793,9 @@ mod tests {
                 sensors: Mutex::new(vec![SensorReading { id: 1, temp_c: 55 }]),
                 applied_modes: Mutex::new(Vec::new()),
                 fan_offsets: Mutex::new(Vec::new()),
+                fail_apply_mode: Mutex::new(false),
+                fail_fan_offset: Mutex::new(false),
+                fail_poll: Mutex::new(false),
             }
         }
 
@@ -645,6 +823,9 @@ mod tests {
         }
 
         fn poll_snapshot(&self) -> Result<HardwareSnapshot, HwError> {
+            if *self.fail_poll.lock().unwrap() {
+                return Err(HwError::Wmi("simulated poll error".into()));
+            }
             let sensors = self.sensors.lock().unwrap().clone();
             let temp = sensors.first().map(|s| s.temp_c);
             Ok(HardwareSnapshot {
@@ -668,11 +849,17 @@ mod tests {
         }
 
         fn apply_thermal_mode(&self, mode: ThermalMode) -> Result<(), HwError> {
+            if *self.fail_apply_mode.lock().unwrap() {
+                return Err(HwError::Wmi("simulated apply error".into()));
+            }
             self.applied_modes.lock().unwrap().push(mode);
             Ok(())
         }
 
         fn set_fan_offset(&self, fan_id: u8, addon_percent: u8) -> Result<(), HwError> {
+            if *self.fail_fan_offset.lock().unwrap() {
+                return Err(HwError::Wmi("simulated offset error".into()));
+            }
             self.fan_offsets.lock().unwrap().push((fan_id, addon_percent));
             Ok(())
         }
@@ -723,7 +910,7 @@ mod tests {
     fn new_test_coordinator_with_game_rule(
         exe_name: &str,
         ac_mode: ThermalMode,
-        _dc_mode: ThermalMode,
+        dc_mode: ThermalMode,
     ) -> ServiceCoordinator<MockBackend> {
         let mut cfg = AuroraConfig::default();
         cfg.ac_default_mode = ThermalMode::UsttBalanced;
@@ -731,9 +918,11 @@ mod tests {
         cfg.upsert_game_rule(GameProfileRule {
             exe_name: exe_name.to_string(),
             thermal_mode: ac_mode,
+            dc_mode: Some(dc_mode),
             g_mode: false,
             enabled: true,
-        });
+        })
+        .unwrap();
         ServiceCoordinator::new(MockBackend::new(), cfg, temp_config_path("game"), true)
     }
 
@@ -807,5 +996,122 @@ mod tests {
         // Same temperature must re-apply offset because evaluators were reset on Custom restore.
         coord.tick(&[]);
         assert_eq!(coord.backend().fan_offsets.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_legacy_modes_map_to_ustt_on_ac16250() {
+        let coord = new_test_coordinator_in_custom_mode();
+        assert_eq!(
+            coord.handle_request(IpcRequest::SetThermalMode(ThermalMode::Quiet)),
+            IpcResponse::Ok
+        );
+        assert_eq!(coord.active_mode(), ThermalMode::UsttQuiet);
+        assert_eq!(
+            coord.handle_request(IpcRequest::SetThermalMode(ThermalMode::Balanced)),
+            IpcResponse::Ok
+        );
+        assert_eq!(coord.active_mode(), ThermalMode::UsttBalanced);
+        assert_eq!(
+            coord.handle_request(IpcRequest::SetThermalMode(ThermalMode::Performance)),
+            IpcResponse::Ok
+        );
+        assert_eq!(coord.active_mode(), ThermalMode::UsttPerformance);
+        assert_eq!(
+            coord.handle_request(IpcRequest::SetThermalMode(ThermalMode::FullSpeed)),
+            IpcResponse::Ok
+        );
+        assert_eq!(coord.active_mode(), ThermalMode::UsttFullSpeed);
+    }
+
+    #[test]
+    fn test_emergency_95c_retries_if_apply_fails() {
+        let coord = new_test_coordinator_in_custom_mode();
+        coord.backend().set_sensor_temp(95);
+        *coord.backend().fail_apply_mode.lock().unwrap() = true;
+        coord.tick(&[]);
+        assert_eq!(coord.active_mode(), ThermalMode::Custom);
+
+        *coord.backend().fail_apply_mode.lock().unwrap() = false;
+        coord.tick(&[]);
+        assert_eq!(coord.active_mode(), ThermalMode::UsttFullSpeed);
+    }
+
+    #[test]
+    fn test_set_fan_config_switches_to_custom_and_retries_offset_error() {
+        let mut cfg = AuroraConfig::default();
+        cfg.ac_default_mode = ThermalMode::UsttBalanced;
+        let path = temp_config_path("fan-custom");
+        let coord = ServiceCoordinator::new(MockBackend::new(), cfg, path.clone(), true);
+
+        let entry = FanConfigEntry {
+            fan_id: 50,
+            sensor_id: Some(1),
+            mode: FanControlMode::Fixed { percent: 70 },
+            hysteresis_percent: 3,
+        };
+        assert_eq!(
+            coord.handle_request(IpcRequest::SetFanConfig(entry)),
+            IpcResponse::Ok
+        );
+        assert_eq!(coord.active_mode(), ThermalMode::Custom);
+
+        *coord.backend().fail_fan_offset.lock().unwrap() = true;
+        coord.tick(&[]);
+        assert!(coord.backend().fan_offsets.lock().unwrap().is_empty());
+
+        *coord.backend().fail_fan_offset.lock().unwrap() = false;
+        coord.tick(&[]);
+        assert_eq!(coord.backend().fan_offsets.lock().unwrap().as_slice(), &[(50, 70)]);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_poll_failure_failsafe_restores_ustt_balanced_after_3_errors() {
+        let coord = new_test_coordinator_in_custom_mode();
+        *coord.backend().fail_poll.lock().unwrap() = true;
+        coord.tick(&[]);
+        coord.tick(&[]);
+        assert_eq!(coord.active_mode(), ThermalMode::Custom);
+        coord.tick(&[]);
+        assert_eq!(coord.active_mode(), ThermalMode::UsttBalanced);
+    }
+
+    #[test]
+    fn test_shutdown_blocks_subsequent_mutating_requests_and_default_mode_persists() {
+        let path = temp_config_path("default-mode");
+        let coord = ServiceCoordinator::new(
+            MockBackend::new(),
+            AuroraConfig::default(),
+            path.clone(),
+            true,
+        );
+        assert_eq!(
+            coord.handle_request(IpcRequest::SetDefaultMode {
+                ac: true,
+                mode: ThermalMode::UsttPerformance,
+            }),
+            IpcResponse::Ok
+        );
+        let reloaded = AuroraConfig::load_or_default(&path).unwrap();
+        assert_eq!(reloaded.ac_default_mode, ThermalMode::UsttPerformance);
+
+        coord.shutdown();
+        let resp = coord.handle_request(IpcRequest::SetThermalMode(ThermalMode::Custom));
+        assert!(matches!(resp, IpcResponse::Error(_)));
+        assert_eq!(coord.active_mode(), ThermalMode::UsttBalanced);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_game_rule_uses_explicit_dc_mode() {
+        let coord = new_test_coordinator_with_game_rule(
+            "indie.exe",
+            ThermalMode::UsttPerformance,
+            ThermalMode::UsttQuiet,
+        );
+        coord.tick(&["indie.exe".into()]);
+        assert_eq!(coord.active_mode(), ThermalMode::UsttPerformance);
+        coord.on_power_ac_dc(false);
+        assert_eq!(coord.active_mode(), ThermalMode::UsttQuiet);
     }
 }

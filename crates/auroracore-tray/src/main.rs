@@ -112,10 +112,12 @@ fn dispatch_hotkey_async(action: HotkeyAction) {
             }
             HotkeyAction::ToggleStealthQuiet => {
                 let target_mode = match send_request(&IpcRequest::GetStatus) {
-                    Ok(IpcResponse::Status(s)) if s.active_mode == ThermalMode::Quiet => {
-                        ThermalMode::Balanced
+                    Ok(IpcResponse::Status(s))
+                        if matches!(s.active_mode, ThermalMode::Quiet | ThermalMode::UsttQuiet) =>
+                    {
+                        ThermalMode::UsttBalanced
                     }
-                    _ => ThermalMode::Quiet,
+                    _ => ThermalMode::UsttQuiet,
                 };
                 let _ = send_request(&IpcRequest::SetThermalMode(target_mode));
             }
@@ -186,7 +188,7 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_INPUT => {
             handle_raw_input(lparam);
-            LRESULT(0)
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_STATUS_UPDATED => {
             let tip = {

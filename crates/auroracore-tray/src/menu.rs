@@ -40,10 +40,10 @@ pub struct MenuItemSpec {
 
 pub fn menu_action_from_id(id: u32) -> Option<MenuAction> {
     match id {
-        IDM_MODE_QUIET => Some(MenuAction::SetThermalMode(ThermalMode::Quiet)),
-        IDM_MODE_BALANCED => Some(MenuAction::SetThermalMode(ThermalMode::Balanced)),
-        IDM_MODE_PERFORMANCE => Some(MenuAction::SetThermalMode(ThermalMode::Performance)),
-        IDM_MODE_FULL_SPEED => Some(MenuAction::SetThermalMode(ThermalMode::FullSpeed)),
+        IDM_MODE_QUIET => Some(MenuAction::SetThermalMode(ThermalMode::UsttQuiet)),
+        IDM_MODE_BALANCED => Some(MenuAction::SetThermalMode(ThermalMode::UsttBalanced)),
+        IDM_MODE_PERFORMANCE => Some(MenuAction::SetThermalMode(ThermalMode::UsttPerformance)),
+        IDM_MODE_FULL_SPEED => Some(MenuAction::SetThermalMode(ThermalMode::UsttFullSpeed)),
         IDM_TOGGLE_GMODE => Some(MenuAction::ToggleGMode),
         IDM_OPEN_UI => Some(MenuAction::OpenUi),
         IDM_EXIT => Some(MenuAction::Exit),
@@ -266,6 +266,22 @@ mod tests {
         for spec in specs {
             assert!(menu_action_from_id(spec.id).is_some());
         }
+        assert_eq!(
+            menu_action_from_id(IDM_MODE_QUIET),
+            Some(MenuAction::SetThermalMode(ThermalMode::UsttQuiet))
+        );
+        assert_eq!(
+            menu_action_from_id(IDM_MODE_BALANCED),
+            Some(MenuAction::SetThermalMode(ThermalMode::UsttBalanced))
+        );
+        assert_eq!(
+            menu_action_from_id(IDM_MODE_PERFORMANCE),
+            Some(MenuAction::SetThermalMode(ThermalMode::UsttPerformance))
+        );
+        assert_eq!(
+            menu_action_from_id(IDM_MODE_FULL_SPEED),
+            Some(MenuAction::SetThermalMode(ThermalMode::UsttFullSpeed))
+        );
         assert_eq!(menu_action_from_id(99999), None);
     }
 
@@ -297,7 +313,7 @@ mod tests {
             snapshot: HardwareSnapshot {
                 cooling_type: CoolingType::Air,
                 active_mode: Some(ThermalMode::GMode),
-                default_mode: Some(ThermalMode::Balanced),
+                default_mode: Some(ThermalMode::UsttBalanced),
                 fans: vec![],
                 sensors: vec![SensorReading { id: 1, temp_c: 78 }],
                 tcc: None,

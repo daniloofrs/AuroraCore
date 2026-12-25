@@ -46,10 +46,11 @@ switch ($Action) {
             Start-Sleep -Seconds 1
         }
         $quotedBin = "`"$BinaryPath`""
-        sc.exe create $ServiceName binPath= $quotedBin start= auto obj= LocalSystem DisplayName= $DisplayName
-        if ($LASTEXITCODE -ne 0) { throw "sc.exe create failed ($LASTEXITCODE)" }
+        New-Service -Name $ServiceName -BinaryPathName $quotedBin -DisplayName $DisplayName -Description $Description -StartupType Automatic | Out-Null
         sc.exe description $ServiceName $Description | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "sc.exe description failed ($LASTEXITCODE)" }
         sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/5000/restart/5000 | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "sc.exe failure failed ($LASTEXITCODE)" }
         sc.exe start $ServiceName
         if ($LASTEXITCODE -ne 0) { throw "sc.exe start failed ($LASTEXITCODE)" }
     }
