@@ -7,8 +7,8 @@ use auroracore_hw::model::ThermalMode;
 use auroracore_ipc::messages::{IpcRequest, IpcResponse, ServiceStatus};
 use auroracore_ipc::pipe::send_request;
 use hotkey::{HotkeyAction, HotkeyFilter, RawKeyEvent};
-use menu::{format_tooltip, show_tray_menu, spawn_sibling_ui, to_wide_null, MenuAction};
-use std::sync::atomic::{AtomicBool, Ordering};
+use menu::{format_tooltip, show_tray_menu, spawn_sibling_exe, to_wide_null, MenuAction};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -36,17 +36,20 @@ const TRAY_ICON_ID: u32 = 1;
 struct TrayState {
     filter: HotkeyFilter,
     last_status: Option<ServiceStatus>,
+    last_status_seq: u64,
     hwnd_raw: isize,
 }
 
 static STATE: OnceLock<Arc<Mutex<TrayState>>> = OnceLock::new();
 static RUNNING: AtomicBool = AtomicBool::new(true);
+static STATUS_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn state() -> &'static Arc<Mutex<TrayState>> {
     STATE.get_or_init(|| {
         Arc::new(Mutex::new(TrayState {
             filter: HotkeyFilter::new(),
             last_status: None,
+            last_status_seq: 0,
             hwnd_raw: 0,
         }))
     })
@@ -74,13 +77,18 @@ unsafe fn create_notify_icon_data(hwnd: HWND, tip: &str) -> NOTIFYICONDATAW {
 }
 
 fn refresh_status_async() {
-    std::thread::spawn(|| {
+    let seq = STATUS_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    std::thread::spawn(move || {
         let fetched = match send_request(&IpcRequest::GetStatus) {
             Ok(IpcResponse::Status(s)) => Some(s),
             _ => None,
         };
         let hwnd_raw = {
             let mut guard = state().lock().expect("tray state lock poisoned");
+            if seq < guard.last_status_seq {
+                return;
+            }
+            guard.last_status_seq = seq;
             guard.last_status = fetched;
             guard.hwnd_raw
         };
@@ -202,7 +210,7 @@ unsafe extern "system" fn wnd_proc(
         WM_TRAYICON => {
             match lparam.0 as u32 {
                 WM_LBUTTONDBLCLK => {
-                    let _ = spawn_sibling_ui();
+                    let _ = spawn_sibling_exe("auroracore-ui.exe");
                 }
                 WM_RBUTTONUP => {
                     let (active_mode, g_mode_active) = {
@@ -220,8 +228,11 @@ unsafe extern "system" fn wnd_proc(
                             MenuAction::ToggleGMode => {
                                 dispatch_ipc_request_async(IpcRequest::ToggleGMode);
                             }
+                            MenuAction::ToggleOverlay => {
+                                let _ = spawn_sibling_exe("auroracore-overlay.exe");
+                            }
                             MenuAction::OpenUi => {
-                                let _ = spawn_sibling_ui();
+                                let _ = spawn_sibling_exe("auroracore-ui.exe");
                             }
                             MenuAction::Exit => {
                                 let _ = DestroyWindow(hwnd);

@@ -33,6 +33,10 @@ fn main() -> ExitCode {
         );
     }
 
+    if let Some(exit) = handle_v2_command(&cmd) {
+        return exit;
+    }
+
     let req = command_to_request(&cmd);
     let mut resp = match send_request(&req) {
         Ok(resp) => resp,
@@ -79,6 +83,8 @@ fn command_to_request(cmd: &CliCommand) -> IpcRequest {
         CliCommand::SetTcc(offset) => IpcRequest::SetTccOffset(*offset),
         CliCommand::SetBoost(enable) => IpcRequest::SetIntelBoost(*enable),
         CliCommand::SetMux(enable) => IpcRequest::SetMuxSwitch(*enable),
+        CliCommand::SetTouchpadBacklight(enable) => IpcRequest::SetTouchpadBacklight(*enable),
+        CliCommand::SetBootSound(enable) => IpcRequest::SetBootSound(*enable),
         CliCommand::ProfileAdd {
             exe,
             ac_mode,
@@ -92,6 +98,184 @@ fn command_to_request(cmd: &CliCommand) -> IpcRequest {
             enabled: true,
         }),
         CliCommand::ProfileRemove(exe) => IpcRequest::RemoveGameRule(exe.clone()),
+        _ => unreachable!("v2 command handled before command_to_request"),
+    }
+}
+
+fn handle_v2_command(cmd: &CliCommand) -> Option<ExitCode> {
+    match cmd {
+        CliCommand::GpuOcStatus => {
+            let live = auroracore_hw::nvapi::read_gpu_oc_state();
+            let saved = match send_request(&IpcRequest::GetStatus) {
+                Ok(IpcResponse::Status(s)) => {
+                    Some((s.config.gpu_core_offset_mhz, s.config.gpu_mem_offset_mhz))
+                }
+                _ => None,
+            };
+            match live {
+                Some(state) => {
+                    println!(
+                        "GPU OC supported: {} | Core: {:+} MHz ({}..={}) | Mem: {:+} MHz ({}..={})",
+                        state.supported,
+                        state.core_offset_mhz,
+                        state.core_range.min_mhz,
+                        state.core_range.max_mhz,
+                        state.mem_offset_mhz,
+                        state.mem_range.min_mhz,
+                        state.mem_range.max_mhz
+                    );
+                }
+                None => println!("GPU OC: unavailable (nvapi64.dll not loaded or unsupported)"),
+            }
+            if let Some((c, m)) = saved {
+                println!("Saved config offsets: Core {:+} MHz, Mem {:+} MHz", c, m);
+            }
+            Some(ExitCode::SUCCESS)
+        }
+        CliCommand::GpuOcSet { core_mhz, mem_mhz } => {
+            Some(apply_and_persist_gpu_oc(*core_mhz, *mem_mhz))
+        }
+        CliCommand::GpuOcReset => Some(apply_and_persist_gpu_oc(0, 0)),
+        CliCommand::GpuOcApplySaved => {
+            let (core, mem) = match send_request(&IpcRequest::GetStatus) {
+                Ok(IpcResponse::Status(s)) => {
+                    (s.config.gpu_core_offset_mhz, s.config.gpu_mem_offset_mhz)
+                }
+                Ok(IpcResponse::Error(e)) => {
+                    eprintln!("service error: {e}");
+                    return Some(ExitCode::FAILURE);
+                }
+                Err(e) => {
+                    eprintln!("IPC error: {e}");
+                    return Some(ExitCode::FAILURE);
+                }
+                _ => return Some(ExitCode::FAILURE),
+            };
+            if core == 0 && mem == 0 {
+                return Some(ExitCode::SUCCESS);
+            }
+            match auroracore_hw::nvapi::apply_gpu_oc_offsets(core, mem) {
+                Ok(state) => {
+                    println!(
+                        "Applied saved GPU OC: Core {:+} MHz, Mem {:+} MHz",
+                        state.core_offset_mhz, state.mem_offset_mhz
+                    );
+                    Some(ExitCode::SUCCESS)
+                }
+                Err(e) => {
+                    eprintln!("NvAPI error: {e}");
+                    Some(ExitCode::FAILURE)
+                }
+            }
+        }
+        CliCommand::ScanGames { json } => {
+            let games = auroracore_hw::games::scan_installed_games();
+            if *json {
+                match serde_json::to_string_pretty(&games) {
+                    Ok(out) => println!("{out}"),
+                    Err(e) => {
+                        eprintln!("JSON error: {e}");
+                        return Some(ExitCode::FAILURE);
+                    }
+                }
+            } else if games.is_empty() {
+                println!("(no installed games found)");
+            } else {
+                for g in games {
+                    println!("{}\t[{:?}]\t{}", g.name, g.launcher, g.exe_name);
+                }
+            }
+            Some(ExitCode::SUCCESS)
+        }
+        CliCommand::Overlay { close } => {
+            let Ok(exe) = std::env::current_exe() else {
+                eprintln!("failed to resolve current exe");
+                return Some(ExitCode::FAILURE);
+            };
+            let Some(overlay) = exe.parent().map(|d| d.join("auroracore-overlay.exe")) else {
+                return Some(ExitCode::FAILURE);
+            };
+            let mut proc = std::process::Command::new(overlay);
+            if *close {
+                proc.arg("--close");
+            }
+            match proc.spawn() {
+                Ok(_) => {
+                    println!("OK");
+                    Some(ExitCode::SUCCESS)
+                }
+                Err(e) => {
+                    eprintln!("failed to launch auroracore-overlay.exe: {e}");
+                    Some(ExitCode::FAILURE)
+                }
+            }
+        }
+        CliCommand::FxList => {
+            let devs = auroracore_hw::alienfx::enumerate_devices();
+            if devs.is_empty() {
+                println!("(no VID_187C AlienFX HID devices detected)");
+            } else {
+                for d in devs {
+                    println!("VID_{:04X} PID_{:04X}  {}  ({})", d.vid, d.pid, d.product_name, d.path);
+                }
+            }
+            Some(ExitCode::SUCCESS)
+        }
+        CliCommand::FxColor { r, g, b } => match auroracore_hw::alienfx::set_all_color(*r, *g, *b) {
+            Ok(n) => {
+                println!("Updated {n} AlienFX device(s)");
+                Some(ExitCode::SUCCESS)
+            }
+            Err(e) => {
+                eprintln!("AlienFX error: {e}");
+                Some(ExitCode::FAILURE)
+            }
+        },
+        CliCommand::FxDim(pct) => match auroracore_hw::alienfx::set_all_dim(*pct) {
+            Ok(n) => {
+                println!("Updated {n} AlienFX device(s)");
+                Some(ExitCode::SUCCESS)
+            }
+            Err(e) => {
+                eprintln!("AlienFX error: {e}");
+                Some(ExitCode::FAILURE)
+            }
+        },
+        _ => None,
+    }
+}
+
+fn apply_and_persist_gpu_oc(core_mhz: i32, mem_mhz: i32) -> ExitCode {
+    let applied = match auroracore_hw::nvapi::apply_gpu_oc_offsets(core_mhz, mem_mhz) {
+        Ok(state) => state,
+        Err(e) => {
+            eprintln!("NvAPI error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match send_request(&IpcRequest::SetGpuOcConfig {
+        core_offset_mhz: applied.core_offset_mhz,
+        mem_offset_mhz: applied.mem_offset_mhz,
+    }) {
+        Ok(IpcResponse::Ok) => {
+            println!(
+                "GPU OC applied & saved: Core {:+} MHz, Mem {:+} MHz",
+                applied.core_offset_mhz, applied.mem_offset_mhz
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(IpcResponse::Error(e)) => {
+            eprintln!("service error: {e}");
+            ExitCode::FAILURE
+        }
+        Ok(_) => {
+            eprintln!("unexpected service response");
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("IPC error: {e}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -137,6 +321,14 @@ fn format_status(status: &ServiceStatus) -> String {
     }
     if let Some(boost) = status.snapshot.intel_boost_enabled {
         let _ = writeln!(out, "Intel Boost: {}", if boost { "on" } else { "off" });
+    }
+    if let Some(ref extras) = status.snapshot.bios_extras {
+        if let Some(tp) = extras.touchpad_backlight_enabled {
+            let _ = writeln!(out, "Touchpad Backlight: {}", if tp { "on" } else { "off" });
+        }
+        if let Some(bs) = extras.boot_sound_enabled {
+            let _ = writeln!(out, "Boot Sound: {}", if bs { "on" } else { "off" });
+        }
     }
 
     for fan in &status.snapshot.fans {
@@ -265,6 +457,7 @@ mod tests {
                 gpu: None,
                 mux_enabled: Some(true),
                 intel_boost_enabled: Some(false),
+                bios_extras: None,
             },
             config: AuroraConfig::default(),
         };

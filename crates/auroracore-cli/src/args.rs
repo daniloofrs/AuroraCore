@@ -10,9 +10,15 @@ Commands:
   mode <quiet|balanced|cool|performance|full_speed|custom>
   gmode <on|off|toggle>
   fan <50|51> <auto|offset <0..100>>
-  tcc <0..15>
+  tcc <0..25>
   boost <on|off>
   mux <on|off>
+  touchpad <on|off>
+  bootsound <on|off>
+  gpu-oc <status|set <core_mhz> <mem_mhz>|reset|apply-saved>
+  scan-games [--json]
+  overlay <toggle|off>
+  fx <list|color <RRGGBB>|dim <0..100>>
   profile list
   profile add <exe> <ac_mode> <dc_mode> [tcc]
   profile remove <exe>";
@@ -33,6 +39,28 @@ pub enum CliCommand {
     SetTcc(u8),
     SetBoost(bool),
     SetMux(bool),
+    SetTouchpadBacklight(bool),
+    SetBootSound(bool),
+    GpuOcStatus,
+    GpuOcSet {
+        core_mhz: i32,
+        mem_mhz: i32,
+    },
+    GpuOcReset,
+    GpuOcApplySaved,
+    ScanGames {
+        json: bool,
+    },
+    Overlay {
+        close: bool,
+    },
+    FxList,
+    FxColor {
+        r: u8,
+        g: u8,
+        b: u8,
+    },
+    FxDim(u8),
     ProfileList,
     ProfileAdd {
         exe: String,
@@ -57,6 +85,12 @@ pub fn parse_args(args: &[String]) -> Result<CliCommand, String> {
         "tcc" => parse_tcc_cmd(rest),
         "boost" => parse_on_off_cmd(rest, "boost").map(CliCommand::SetBoost),
         "mux" => parse_on_off_cmd(rest, "mux").map(CliCommand::SetMux),
+        "touchpad" => parse_on_off_cmd(rest, "touchpad").map(CliCommand::SetTouchpadBacklight),
+        "bootsound" => parse_on_off_cmd(rest, "bootsound").map(CliCommand::SetBootSound),
+        "gpu-oc" => parse_gpu_oc(rest),
+        "scan-games" => parse_scan_games(rest),
+        "overlay" => parse_overlay(rest),
+        "fx" => parse_fx(rest),
         "profile" => parse_profile(rest),
         other => Err(format!("unknown command '{other}'\n\n{USAGE}")),
     }
@@ -204,6 +238,70 @@ fn parse_thermal_mode(input: &str, allow_gmode: bool) -> Result<ThermalMode, Str
         _ => Err(format!(
             "invalid thermal mode '{input}': expected quiet|balanced|cool|performance|full_speed|custom"
         )),
+    }
+}
+
+fn parse_gpu_oc(rest: &[String]) -> Result<CliCommand, String> {
+    match rest {
+        [sub] if sub == "status" => Ok(CliCommand::GpuOcStatus),
+        [sub] if sub == "reset" => Ok(CliCommand::GpuOcReset),
+        [sub] if sub == "apply-saved" => Ok(CliCommand::GpuOcApplySaved),
+        [sub, core_s, mem_s] if sub == "set" => {
+            let core_mhz = core_s
+                .parse::<i32>()
+                .map_err(|_| format!("invalid core offset '{core_s}'"))?;
+            let mem_mhz = mem_s
+                .parse::<i32>()
+                .map_err(|_| format!("invalid mem offset '{mem_s}'"))?;
+            Ok(CliCommand::GpuOcSet { core_mhz, mem_mhz })
+        }
+        _ => Err("usage: auroracore-cli gpu-oc <status|set <core_mhz> <mem_mhz>|reset|apply-saved>".to_string()),
+    }
+}
+
+fn parse_scan_games(rest: &[String]) -> Result<CliCommand, String> {
+    match rest {
+        [] => Ok(CliCommand::ScanGames { json: false }),
+        [flag] if flag == "--json" => Ok(CliCommand::ScanGames { json: true }),
+        _ => Err("usage: auroracore-cli scan-games [--json]".to_string()),
+    }
+}
+
+fn parse_overlay(rest: &[String]) -> Result<CliCommand, String> {
+    match rest {
+        [] => Ok(CliCommand::Overlay { close: false }),
+        [arg] if arg == "toggle" => Ok(CliCommand::Overlay { close: false }),
+        [arg] if arg == "off" => Ok(CliCommand::Overlay { close: true }),
+        _ => Err("usage: auroracore-cli overlay <toggle|off>".to_string()),
+    }
+}
+
+fn parse_fx(rest: &[String]) -> Result<CliCommand, String> {
+    match rest {
+        [sub] if sub == "list" => Ok(CliCommand::FxList),
+        [sub, hex] if sub == "color" => {
+            let clean = hex.trim_start_matches('#');
+            if clean.len() != 6 {
+                return Err(format!("invalid hex color '{hex}': expected RRGGBB"));
+            }
+            let r = u8::from_str_radix(&clean[0..2], 16)
+                .map_err(|_| format!("invalid hex color '{hex}'"))?;
+            let g = u8::from_str_radix(&clean[2..4], 16)
+                .map_err(|_| format!("invalid hex color '{hex}'"))?;
+            let b = u8::from_str_radix(&clean[4..6], 16)
+                .map_err(|_| format!("invalid hex color '{hex}'"))?;
+            Ok(CliCommand::FxColor { r, g, b })
+        }
+        [sub, pct_s] if sub == "dim" => {
+            let pct = pct_s
+                .parse::<u8>()
+                .map_err(|_| format!("invalid dim percent '{pct_s}': expected 0..=100"))?;
+            if pct > 100 {
+                return Err(format!("dim percent {pct} out of range 0..=100"));
+            }
+            Ok(CliCommand::FxDim(pct))
+        }
+        _ => Err("usage: auroracore-cli fx <list|color <RRGGBB>|dim <0..100>>".to_string()),
     }
 }
 
@@ -360,5 +458,49 @@ mod tests {
         );
         assert!(parse_args(&[]).is_err());
         assert!(parse_args(&["unknown".into()]).is_err());
+
+        assert_eq!(
+            parse_args(&["touchpad".into(), "on".into()]),
+            Ok(CliCommand::SetTouchpadBacklight(true))
+        );
+        assert_eq!(
+            parse_args(&["bootsound".into(), "off".into()]),
+            Ok(CliCommand::SetBootSound(false))
+        );
+        assert_eq!(
+            parse_args(&["gpu-oc".into(), "status".into()]),
+            Ok(CliCommand::GpuOcStatus)
+        );
+        assert_eq!(
+            parse_args(&["gpu-oc".into(), "set".into(), "120".into(), "250".into()]),
+            Ok(CliCommand::GpuOcSet {
+                core_mhz: 120,
+                mem_mhz: 250,
+            })
+        );
+        assert_eq!(
+            parse_args(&["gpu-oc".into(), "reset".into()]),
+            Ok(CliCommand::GpuOcReset)
+        );
+        assert_eq!(
+            parse_args(&["scan-games".into(), "--json".into()]),
+            Ok(CliCommand::ScanGames { json: true })
+        );
+        assert_eq!(
+            parse_args(&["overlay".into(), "off".into()]),
+            Ok(CliCommand::Overlay { close: true })
+        );
+        assert_eq!(
+            parse_args(&["fx".into(), "color".into(), "38BDF8".into()]),
+            Ok(CliCommand::FxColor {
+                r: 0x38,
+                g: 0xBD,
+                b: 0xF8,
+            })
+        );
+        assert_eq!(
+            parse_args(&["fx".into(), "dim".into(), "80".into()]),
+            Ok(CliCommand::FxDim(80))
+        );
     }
 }

@@ -21,11 +21,13 @@ pub const IDM_MODE_FULL_SPEED: u32 = 1004;
 pub const IDM_TOGGLE_GMODE: u32 = 1005;
 pub const IDM_OPEN_UI: u32 = 1006;
 pub const IDM_EXIT: u32 = 1007;
+pub const IDM_TOGGLE_OVERLAY: u32 = 1008;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuAction {
     SetThermalMode(ThermalMode),
     ToggleGMode,
+    ToggleOverlay,
     OpenUi,
     Exit,
 }
@@ -45,6 +47,7 @@ pub fn menu_action_from_id(id: u32) -> Option<MenuAction> {
         IDM_MODE_PERFORMANCE => Some(MenuAction::SetThermalMode(ThermalMode::UsttPerformance)),
         IDM_MODE_FULL_SPEED => Some(MenuAction::SetThermalMode(ThermalMode::UsttFullSpeed)),
         IDM_TOGGLE_GMODE => Some(MenuAction::ToggleGMode),
+        IDM_TOGGLE_OVERLAY => Some(MenuAction::ToggleOverlay),
         IDM_OPEN_UI => Some(MenuAction::OpenUi),
         IDM_EXIT => Some(MenuAction::Exit),
         _ => None,
@@ -103,10 +106,16 @@ pub fn build_menu_specs(
             separator_before: true,
         },
         MenuItemSpec {
+            id: IDM_TOGGLE_OVERLAY,
+            label: "Alternar Overlay HUD",
+            checked: false,
+            separator_before: true,
+        },
+        MenuItemSpec {
             id: IDM_OPEN_UI,
             label: "Abrir AuroraCore",
             checked: false,
-            separator_before: true,
+            separator_before: false,
         },
         MenuItemSpec {
             id: IDM_EXIT,
@@ -146,26 +155,24 @@ pub fn format_tooltip(status: Option<&ServiceStatus>) -> String {
     raw.chars().take(127).collect()
 }
 
-pub fn sibling_ui_path(current_exe: &Path) -> Option<PathBuf> {
-    current_exe
-        .parent()
-        .map(|dir| dir.join("auroracore-ui.exe"))
+pub fn sibling_exe_path(current_exe: &Path, exe_name: &str) -> Option<PathBuf> {
+    current_exe.parent().map(|dir| dir.join(exe_name))
 }
 
 pub fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
 
-pub fn spawn_sibling_ui() -> std::io::Result<()> {
+pub fn spawn_sibling_exe(exe_name: &str) -> std::io::Result<()> {
     let current_exe = std::env::current_exe()?;
-    let ui_path = sibling_ui_path(&current_exe).ok_or_else(|| {
+    let target_path = sibling_exe_path(&current_exe, exe_name).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::NotFound,
             "could not determine parent directory of current executable",
         )
     })?;
 
-    let wide_app = to_wide_null(&ui_path.to_string_lossy());
+    let wide_app = to_wide_null(&target_path.to_string_lossy());
     let si = STARTUPINFOW {
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,
         ..Default::default()
@@ -322,6 +329,7 @@ mod tests {
                 gpu: None,
                 mux_enabled: None,
                 intel_boost_enabled: None,
+                bios_extras: None,
             },
             config: AuroraConfig::default(),
         };
@@ -331,12 +339,15 @@ mod tests {
     }
 
     #[test]
-    fn test_sibling_ui_path_resolves_auroracore_ui_exe() {
-        let p = sibling_ui_path(Path::new(r"C:\Program Files\AuroraCore\auroracore-tray.exe"))
-            .unwrap();
+    fn test_sibling_exe_path_resolves_ui_and_overlay() {
+        let tray = Path::new(r"C:\Program Files\AuroraCore\auroracore-tray.exe");
         assert_eq!(
-            p,
+            sibling_exe_path(tray, "auroracore-ui.exe").unwrap(),
             PathBuf::from(r"C:\Program Files\AuroraCore\auroracore-ui.exe")
+        );
+        assert_eq!(
+            sibling_exe_path(tray, "auroracore-overlay.exe").unwrap(),
+            PathBuf::from(r"C:\Program Files\AuroraCore\auroracore-overlay.exe")
         );
     }
 }
