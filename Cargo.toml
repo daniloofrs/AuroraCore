@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/auroracore-hw",
+    "crates/auroracore-ipc",
 ]
 
 [workspace.package]
