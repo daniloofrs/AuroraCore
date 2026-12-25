@@ -251,6 +251,13 @@ impl PipeServer {
                 Ok(req) => handler(req),
                 Err(err) => IpcResponse::Error(format!("invalid IPC request JSON: {err}")),
             },
+            Err(err) if matches!(err.kind(), io::ErrorKind::TimedOut | io::ErrorKind::UnexpectedEof) => {
+                // Never flush on a stalled or disconnected client: `FlushFileBuffers` blocks
+                // until the client drains or closes its handle, which would wedge the accept loop.
+                let _ = unsafe { DisconnectNamedPipe(pipe.raw()) };
+                drop(pipe);
+                return Ok(());
+            }
             Err(err) => IpcResponse::Error(format!("IPC frame read error: {err}")),
         };
 
@@ -406,10 +413,11 @@ mod tests {
         stalled.0.write_all(b"{\"cmd\":\"ping\"").unwrap();
         stalled.0.flush().unwrap();
         std::thread::sleep(Duration::from_millis(220));
-        drop(stalled);
 
+        // Keep `stalled` open while the second client connects to prove the accept loop recovered.
         let resp = send_request_to_pipe(&pipe_name, &IpcRequest::Ping).unwrap();
         assert!(matches!(resp, IpcResponse::Pong));
+        drop(stalled);
         handle.join().unwrap();
     }
 }
