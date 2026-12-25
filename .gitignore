@@ -6,6 +6,11 @@
 /target/
 **/*.rs.bk
 
+# Tauri UI build & dependencies
+apps/ui/node_modules/
+apps/ui/dist/
+apps/ui/src-tauri/target/
+
 # IDE & OS
 .vscode/
 .idea/
