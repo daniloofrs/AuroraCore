@@ -4,7 +4,9 @@ use auroracore_hw::curve::{
 };
 use auroracore_hw::model::{HardwareSnapshot, ThermalMode};
 use auroracore_ipc::config::{
-    AuroraConfig, FanConfigEntry, DEFAULT_CONFIG_PATH, MAX_CURVE_POINTS, MAX_FANS,
+    AuroraConfig, FanConfigEntry, DEFAULT_CONFIG_PATH, GPU_CORE_OFFSET_MAX_MHZ,
+    GPU_CORE_OFFSET_MIN_MHZ, GPU_MEM_OFFSET_MAX_MHZ, GPU_MEM_OFFSET_MIN_MHZ, MAX_CURVE_POINTS,
+    MAX_FANS,
 };
 use auroracore_ipc::messages::{IpcRequest, IpcResponse, ServiceStatus};
 use std::collections::HashMap;
@@ -100,13 +102,17 @@ impl<H: HardwareBackend> ServiceCoordinator<H> {
         if self.shutting_down.load(Ordering::Acquire) {
             return;
         }
-        let (mode, tcc, intel_boost, mux) = {
+        let (mode, tcc, intel_boost, mux, touchpad, boot_sound, gpu_core, gpu_mem) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             (
                 guard.active_mode,
                 guard.config.tcc_offset,
                 guard.config.intel_boost_enabled,
                 guard.config.mux_enabled,
+                guard.config.touchpad_backlight_enabled,
+                guard.config.boot_sound_enabled,
+                guard.config.gpu_core_offset_mhz,
+                guard.config.gpu_mem_offset_mhz,
             )
         };
 
@@ -119,6 +125,15 @@ impl<H: HardwareBackend> ServiceCoordinator<H> {
         }
         if let Some(enable) = mux {
             let _ = self.backend.set_mux_switch(enable);
+        }
+        if let Some(enable) = touchpad {
+            let _ = self.backend.set_touchpad_backlight(enable);
+        }
+        if let Some(enable) = boot_sound {
+            let _ = self.backend.set_boot_sound(enable);
+        }
+        if gpu_core != 0 || gpu_mem != 0 {
+            spawn_sibling_gpu_oc_apply();
         }
     }
 
@@ -152,6 +167,14 @@ impl<H: HardwareBackend> ServiceCoordinator<H> {
             IpcRequest::SetTccOffset(offset) => self.handle_set_tcc_offset_locked(offset),
             IpcRequest::SetIntelBoost(enable) => self.handle_set_intel_boost_locked(enable),
             IpcRequest::SetMuxSwitch(enable) => self.handle_set_mux_switch_locked(enable),
+            IpcRequest::SetTouchpadBacklight(enable) => {
+                self.handle_set_touchpad_backlight_locked(enable)
+            }
+            IpcRequest::SetBootSound(enable) => self.handle_set_boot_sound_locked(enable),
+            IpcRequest::SetGpuOcConfig {
+                core_offset_mhz,
+                mem_offset_mhz,
+            } => self.handle_set_gpu_oc_config_locked(core_offset_mhz, mem_offset_mhz),
             IpcRequest::UpsertGameRule(rule) => {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Err(err) = guard.config.upsert_game_rule(rule) {
@@ -507,6 +530,45 @@ impl<H: HardwareBackend> ServiceCoordinator<H> {
         save_config_response(&guard.config, &guard.config_path)
     }
 
+    fn handle_set_touchpad_backlight_locked(&self, enable: bool) -> IpcResponse {
+        if let Err(err) = self.backend.set_touchpad_backlight(enable) {
+            return IpcResponse::Error(err.to_string());
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.config.touchpad_backlight_enabled = Some(enable);
+        save_config_response(&guard.config, &guard.config_path)
+    }
+
+    fn handle_set_boot_sound_locked(&self, enable: bool) -> IpcResponse {
+        if let Err(err) = self.backend.set_boot_sound(enable) {
+            return IpcResponse::Error(err.to_string());
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.config.boot_sound_enabled = Some(enable);
+        save_config_response(&guard.config, &guard.config_path)
+    }
+
+    fn handle_set_gpu_oc_config_locked(
+        &self,
+        core_offset_mhz: i32,
+        mem_offset_mhz: i32,
+    ) -> IpcResponse {
+        if !(GPU_CORE_OFFSET_MIN_MHZ..=GPU_CORE_OFFSET_MAX_MHZ).contains(&core_offset_mhz) {
+            return IpcResponse::Error(format!(
+                "gpu core offset {core_offset_mhz} MHz out of range {GPU_CORE_OFFSET_MIN_MHZ}..={GPU_CORE_OFFSET_MAX_MHZ}"
+            ));
+        }
+        if !(GPU_MEM_OFFSET_MIN_MHZ..=GPU_MEM_OFFSET_MAX_MHZ).contains(&mem_offset_mhz) {
+            return IpcResponse::Error(format!(
+                "gpu memory offset {mem_offset_mhz} MHz out of range {GPU_MEM_OFFSET_MIN_MHZ}..={GPU_MEM_OFFSET_MAX_MHZ}"
+            ));
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.config.gpu_core_offset_mhz = core_offset_mhz;
+        guard.config.gpu_mem_offset_mhz = mem_offset_mhz;
+        save_config_response(&guard.config, &guard.config_path)
+    }
+
     fn evaluate_custom_fans_locked(&self) {
         let snapshot = match self.backend.poll_snapshot() {
             Ok(snap) => {
@@ -749,6 +811,19 @@ fn save_config_response(config: &AuroraConfig, path: &PathBuf) -> IpcResponse {
     }
 }
 
+fn spawn_sibling_gpu_oc_apply() {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let cli = dir.join("auroracore-cli.exe");
+            if cli.is_file() {
+                let _ = std::process::Command::new(cli)
+                    .args(["gpu-oc", "apply-saved"])
+                    .spawn();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -765,6 +840,8 @@ mod tests {
         sensors: Mutex<Vec<SensorReading>>,
         applied_modes: Mutex<Vec<ThermalMode>>,
         fan_offsets: Mutex<Vec<(u8, u8)>>,
+        touchpad_writes: Mutex<Vec<bool>>,
+        boot_sound_writes: Mutex<Vec<bool>>,
         fail_apply_mode: Mutex<bool>,
         fail_fan_offset: Mutex<bool>,
         fail_poll: Mutex<bool>,
@@ -793,6 +870,8 @@ mod tests {
                 sensors: Mutex::new(vec![SensorReading { id: 1, temp_c: 55 }]),
                 applied_modes: Mutex::new(Vec::new()),
                 fan_offsets: Mutex::new(Vec::new()),
+                touchpad_writes: Mutex::new(Vec::new()),
+                boot_sound_writes: Mutex::new(Vec::new()),
                 fail_apply_mode: Mutex::new(false),
                 fail_fan_offset: Mutex::new(false),
                 fail_poll: Mutex::new(false),
@@ -845,6 +924,7 @@ mod tests {
                 gpu: None,
                 mux_enabled: None,
                 intel_boost_enabled: None,
+                bios_extras: None,
             })
         }
 
@@ -873,6 +953,16 @@ mod tests {
         }
 
         fn set_intel_boost(&self, _enable: bool) -> Result<(), HwError> {
+            Ok(())
+        }
+
+        fn set_touchpad_backlight(&self, enable: bool) -> Result<(), HwError> {
+            self.touchpad_writes.lock().unwrap().push(enable);
+            Ok(())
+        }
+
+        fn set_boot_sound(&self, enable: bool) -> Result<(), HwError> {
+            self.boot_sound_writes.lock().unwrap().push(enable);
             Ok(())
         }
     }
@@ -1113,5 +1203,49 @@ mod tests {
         assert_eq!(coord.active_mode(), ThermalMode::UsttPerformance);
         coord.on_power_ac_dc(false);
         assert_eq!(coord.active_mode(), ThermalMode::UsttQuiet);
+    }
+
+    #[test]
+    fn test_v2_ipc_requests_touchpad_bootsound_and_gpu_oc() {
+        let path = temp_config_path("v2-reqs");
+        let coord = ServiceCoordinator::new(
+            MockBackend::new(),
+            AuroraConfig::default(),
+            path.clone(),
+            true,
+        );
+
+        assert_eq!(
+            coord.handle_request(IpcRequest::SetTouchpadBacklight(false)),
+            IpcResponse::Ok
+        );
+        assert_eq!(
+            coord.handle_request(IpcRequest::SetBootSound(true)),
+            IpcResponse::Ok
+        );
+        assert_eq!(
+            coord.handle_request(IpcRequest::SetGpuOcConfig {
+                core_offset_mhz: 120,
+                mem_offset_mhz: 250,
+            }),
+            IpcResponse::Ok
+        );
+        assert!(matches!(
+            coord.handle_request(IpcRequest::SetGpuOcConfig {
+                core_offset_mhz: 900,
+                mem_offset_mhz: 0,
+            }),
+            IpcResponse::Error(_)
+        ));
+
+        assert_eq!(coord.backend().touchpad_writes.lock().unwrap().as_slice(), &[false]);
+        assert_eq!(coord.backend().boot_sound_writes.lock().unwrap().as_slice(), &[true]);
+
+        let reloaded = AuroraConfig::load_or_default(&path).unwrap();
+        assert_eq!(reloaded.touchpad_backlight_enabled, Some(false));
+        assert_eq!(reloaded.boot_sound_enabled, Some(true));
+        assert_eq!(reloaded.gpu_core_offset_mhz, 120);
+        assert_eq!(reloaded.gpu_mem_offset_mhz, 250);
+        let _ = std::fs::remove_file(path);
     }
 }

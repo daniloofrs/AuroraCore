@@ -32,6 +32,12 @@ pub enum IpcRequest {
     SetTccOffset(u8),
     SetIntelBoost(bool),
     SetMuxSwitch(bool),
+    SetTouchpadBacklight(bool),
+    SetBootSound(bool),
+    SetGpuOcConfig {
+        core_offset_mhz: i32,
+        mem_offset_mhz: i32,
+    },
     UpsertGameRule(GameProfileRule),
     RemoveGameRule(String),
 }
@@ -168,6 +174,7 @@ mod tests {
                 gpu: None,
                 mux_enabled: Some(true),
                 intel_boost_enabled: Some(true),
+                bios_extras: None,
             },
             config: AuroraConfig::default(),
         };
@@ -175,5 +182,18 @@ mod tests {
         let json = serde_json::to_vec(&resp).unwrap();
         let parsed: IpcResponse = serde_json::from_slice(&json).unwrap();
         assert_eq!(parsed, resp);
+
+        for req in [
+            IpcRequest::SetTouchpadBacklight(true),
+            IpcRequest::SetBootSound(false),
+            IpcRequest::SetGpuOcConfig {
+                core_offset_mhz: 150,
+                mem_offset_mhz: 300,
+            },
+        ] {
+            let encoded = serde_json::to_vec(&req).unwrap();
+            let decoded: IpcRequest = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(decoded, req);
+        }
     }
 }

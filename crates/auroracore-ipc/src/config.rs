@@ -21,6 +21,12 @@ pub const MAX_FANS: usize = 16;
 /// Maximum control points allowed in a single fan curve.
 pub const MAX_CURVE_POINTS: usize = 16;
 
+/// Hard minimum and maximum GPU core/memory clock offsets (in MHz).
+pub const GPU_CORE_OFFSET_MIN_MHZ: i32 = -500;
+pub const GPU_CORE_OFFSET_MAX_MHZ: i32 = 500;
+pub const GPU_MEM_OFFSET_MIN_MHZ: i32 = -1000;
+pub const GPU_MEM_OFFSET_MAX_MHZ: i32 = 1500;
+
 /// Per-fan control configuration persisted in `config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FanConfigEntry {
@@ -68,6 +74,14 @@ pub struct AuroraConfig {
     #[serde(default)]
     pub mux_enabled: Option<bool>,
     #[serde(default)]
+    pub gpu_core_offset_mhz: i32,
+    #[serde(default)]
+    pub gpu_mem_offset_mhz: i32,
+    #[serde(default)]
+    pub touchpad_backlight_enabled: Option<bool>,
+    #[serde(default)]
+    pub boot_sound_enabled: Option<bool>,
+    #[serde(default)]
     pub fans: Vec<FanConfigEntry>,
     #[serde(default)]
     pub game_rules: Vec<GameProfileRule>,
@@ -89,6 +103,10 @@ impl Default for AuroraConfig {
             tcc_offset: 0,
             intel_boost_enabled: None,
             mux_enabled: None,
+            gpu_core_offset_mhz: 0,
+            gpu_mem_offset_mhz: 0,
+            touchpad_backlight_enabled: None,
+            boot_sound_enabled: None,
             fans: Vec::new(),
             game_rules: Vec::new(),
         }
@@ -164,6 +182,19 @@ impl AuroraConfig {
         }
         for fan in &self.fans {
             validate_fan_entry(fan)?;
+        }
+        if !(GPU_CORE_OFFSET_MIN_MHZ..=GPU_CORE_OFFSET_MAX_MHZ).contains(&self.gpu_core_offset_mhz)
+        {
+            return Err(ConfigError::Validation(format!(
+                "gpu_core_offset_mhz {} out of range {GPU_CORE_OFFSET_MIN_MHZ}..={GPU_CORE_OFFSET_MAX_MHZ}",
+                self.gpu_core_offset_mhz
+            )));
+        }
+        if !(GPU_MEM_OFFSET_MIN_MHZ..=GPU_MEM_OFFSET_MAX_MHZ).contains(&self.gpu_mem_offset_mhz) {
+            return Err(ConfigError::Validation(format!(
+                "gpu_mem_offset_mhz {} out of range {GPU_MEM_OFFSET_MIN_MHZ}..={GPU_MEM_OFFSET_MAX_MHZ}",
+                self.gpu_mem_offset_mhz
+            )));
         }
         Ok(())
     }
@@ -444,5 +475,28 @@ mod tests {
                 hysteresis_percent: 3,
             })
             .is_err());
+
+        let mut bad_gpu_core = AuroraConfig::default();
+        bad_gpu_core.gpu_core_offset_mhz = GPU_CORE_OFFSET_MAX_MHZ + 1;
+        assert!(bad_gpu_core.validate().is_err());
+
+        let mut bad_gpu_mem = AuroraConfig::default();
+        bad_gpu_mem.gpu_mem_offset_mhz = GPU_MEM_OFFSET_MIN_MHZ - 1;
+        assert!(bad_gpu_mem.validate().is_err());
+    }
+
+    #[test]
+    fn test_config_deserializes_v1_toml_without_v2_fields() {
+        let legacy_toml = r#"
+ac_default_mode = "ustt_balanced"
+dc_default_mode = "ustt_quiet"
+tcc_offset = 10
+"#;
+        let parsed: AuroraConfig = toml::from_str(legacy_toml).unwrap();
+        assert_eq!(parsed.tcc_offset, 10);
+        assert_eq!(parsed.gpu_core_offset_mhz, 0);
+        assert_eq!(parsed.gpu_mem_offset_mhz, 0);
+        assert_eq!(parsed.touchpad_backlight_enabled, None);
+        assert_eq!(parsed.boot_sound_enabled, None);
     }
 }
