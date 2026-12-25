@@ -4,6 +4,7 @@
 
 # Rust build artifacts
 /target/
+/dist/
 **/*.rs.bk
 
 # Tauri UI build & dependencies
