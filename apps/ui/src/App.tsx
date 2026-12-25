@@ -21,21 +21,21 @@ const SECTIONS: readonly { id: SectionId; title: string }[] = [
 ];
 
 const THERMAL_MODE_OPTIONS: readonly { value: ThermalMode; label: string }[] = [
-  { value: "quiet", label: "Silencioso" },
-  { value: "balanced", label: "Equilibrado" },
-  { value: "performance", label: "Desempenho" },
-  { value: "full_speed", label: "Máximo" },
+  { value: "ustt_quiet", label: "Silencioso" },
+  { value: "ustt_balanced", label: "Equilibrado" },
+  { value: "ustt_cool", label: "Frio" },
+  { value: "ustt_performance", label: "Desempenho" },
+  { value: "ustt_full_speed", label: "Máximo" },
+  { value: "custom", label: "Manual" },
 ];
 
 const DEFAULT_MODE_SELECT_OPTIONS: readonly { value: ThermalMode; label: string }[] = [
-  { value: "quiet", label: "Silencioso" },
-  { value: "balanced", label: "Equilibrado" },
-  { value: "performance", label: "Desempenho" },
-  { value: "full_speed", label: "Máximo" },
-  { value: "ustt_balanced", label: "USTT Equilibrado" },
-  { value: "ustt_performance", label: "USTT Desempenho" },
-  { value: "ustt_quiet", label: "USTT Silencioso" },
-  { value: "ustt_battery_saver", label: "USTT Economia" },
+  { value: "ustt_quiet", label: "Silencioso" },
+  { value: "ustt_balanced", label: "Equilibrado" },
+  { value: "ustt_cool", label: "Frio" },
+  { value: "ustt_performance", label: "Desempenho" },
+  { value: "ustt_full_speed", label: "Máximo" },
+  { value: "custom", label: "Manual" },
 ];
 
 interface TempSample {
@@ -104,7 +104,8 @@ export function App() {
   const [ipcError, setIpcError] = useState<string | null>(null);
   const [history, setHistory] = useState<TempSample[]>([]);
   const [newExe, setNewExe] = useState("");
-  const [newMode, setNewMode] = useState<ThermalMode>("performance");
+  const [newMode, setNewMode] = useState<ThermalMode>("ustt_performance");
+  const [newDcMode, setNewDcMode] = useState<ThermalMode>("ustt_cool");
   const [newGMode, setNewGMode] = useState(true);
 
   const appWindow = getCurrentWindow();
@@ -151,7 +152,7 @@ export function App() {
   const segmentedMode: ThermalMode =
     status && THERMAL_MODE_OPTIONS.some((o) => o.value === status.active_mode)
       ? status.active_mode
-      : "balanced";
+      : "ustt_balanced";
 
   const handleAddGameRule = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -160,6 +161,7 @@ export function App() {
     const rule: GameProfileRule = {
       exe_name: trimmed,
       thermal_mode: newMode,
+      dc_mode: newDcMode,
       g_mode: newGMode,
       enabled: true,
     };
@@ -300,7 +302,7 @@ export function App() {
               </Card>
 
               <Card title="Perfil Térmico">
-                <Row label="Modo ativo" hint="Aplicado via AWCCWmiMethodFunction">
+                <Row label="Modo ativo" hint="Aplicado via AWCCWmiMethodFunction" stacked>
                   <Segmented
                     label="Modo térmico ativo"
                     value={segmentedMode}
@@ -416,7 +418,7 @@ export function App() {
           {section === "games" ? (
             <>
               <Card title="Adicionar Regra por Executável">
-                <form className="row" onSubmit={(e) => void handleAddGameRule(e)}>
+                <form className="row" style={{ flexWrap: "wrap" }} onSubmit={(e) => void handleAddGameRule(e)}>
                   <input
                     className="text-input"
                     type="text"
@@ -426,10 +428,16 @@ export function App() {
                     onChange={(e) => setNewExe(e.target.value)}
                   />
                   <Select
-                    label="Perfil do jogo"
+                    label="Perfil AC do jogo"
                     value={newMode}
                     options={THERMAL_MODE_OPTIONS}
                     onChange={setNewMode}
+                  />
+                  <Select
+                    label="Perfil DC do jogo"
+                    value={newDcMode}
+                    options={THERMAL_MODE_OPTIONS}
+                    onChange={setNewDcMode}
                   />
                   <label className="push-group" style={{ fontSize: "12px" }}>
                     <input
@@ -451,7 +459,7 @@ export function App() {
                     <Row
                       key={rule.exe_name}
                       label={rule.exe_name}
-                      hint={`Modo: ${rule.thermal_mode} · G-Mode: ${rule.g_mode ? "Sim" : "Não"}`}
+                      hint={`AC: ${rule.thermal_mode} · DC: ${rule.dc_mode ?? "auto"} · G-Mode: ${rule.g_mode ? "Sim" : "Não"}`}
                     >
                       <div className="push-group">
                         <Toggle
@@ -502,10 +510,22 @@ export function App() {
                 >
                   <Select
                     label="Modo padrão AC"
-                    value={status?.config.ac_default_mode ?? "balanced"}
+                    value={status?.config.ac_default_mode ?? "ustt_balanced"}
                     options={DEFAULT_MODE_SELECT_OPTIONS}
                     disabled={!status}
-                    onChange={(mode) => void runCommand("set_thermal_mode", { mode })}
+                    onChange={(mode) => void runCommand("set_default_mode", { ac: true, mode })}
+                  />
+                </Row>
+                <Row
+                  label="Modo padrão na bateria (DC)"
+                  hint="Aplicado automaticamente ao operar na bateria"
+                >
+                  <Select
+                    label="Modo padrão DC"
+                    value={status?.config.dc_default_mode ?? "ustt_quiet"}
+                    options={DEFAULT_MODE_SELECT_OPTIONS}
+                    disabled={!status}
+                    onChange={(mode) => void runCommand("set_default_mode", { ac: false, mode })}
                   />
                 </Row>
               </Card>

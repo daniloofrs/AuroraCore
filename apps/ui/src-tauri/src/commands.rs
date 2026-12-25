@@ -39,6 +39,11 @@ pub async fn set_thermal_mode(mode: ThermalMode) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub async fn set_default_mode(ac: bool, mode: ThermalMode) -> Result<(), String> {
+    send_expect_ok(IpcRequest::SetDefaultMode { ac, mode }).await
+}
+
+#[tauri::command]
 pub async fn toggle_gmode() -> Result<(), String> {
     send_expect_ok(IpcRequest::ToggleGMode).await
 }
@@ -89,13 +94,13 @@ mod tests {
         let status = IpcResponse::Status(ServiceStatus {
             service_version: "0.1.0".to_string(),
             on_ac_power: true,
-            active_mode: ThermalMode::Balanced,
+            active_mode: ThermalMode::UsttBalanced,
             g_mode_active: false,
             active_game: None,
             snapshot: HardwareSnapshot {
                 cooling_type: CoolingType::Air,
-                active_mode: Some(ThermalMode::Balanced),
-                default_mode: Some(ThermalMode::Balanced),
+                active_mode: Some(ThermalMode::UsttBalanced),
+                default_mode: Some(ThermalMode::UsttBalanced),
                 fans: vec![],
                 sensors: vec![],
                 tcc: None,

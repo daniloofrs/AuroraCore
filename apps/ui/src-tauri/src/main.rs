@@ -9,7 +9,7 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::Threading::CreateMutexW;
 
-const SINGLE_INSTANCE_MUTEX: &str = r"Global\AuroraCoreUI_SingleInstance";
+const SINGLE_INSTANCE_MUTEX: &str = r"Local\AuroraCoreUI_SingleInstance";
 
 struct SingleInstanceGuard(HANDLE);
 
@@ -51,6 +51,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             commands::get_status,
             commands::set_thermal_mode,
+            commands::set_default_mode,
             commands::toggle_gmode,
             commands::set_fan_config,
             commands::set_tcc_offset,

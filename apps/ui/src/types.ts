@@ -29,6 +29,7 @@ export interface FanConfigEntry {
 export interface GameProfileRule {
   exe_name: string;
   thermal_mode: ThermalMode;
+  dc_mode?: ThermalMode | null;
   g_mode: boolean;
   enabled: boolean;
 }
