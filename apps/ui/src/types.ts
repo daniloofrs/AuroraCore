@@ -40,6 +40,10 @@ export interface AuroraConfig {
   tcc_offset: number;
   intel_boost_enabled: boolean | null;
   mux_enabled: boolean | null;
+  gpu_core_offset_mhz?: number;
+  gpu_mem_offset_mhz?: number;
+  touchpad_backlight_enabled?: boolean | null;
+  boot_sound_enabled?: boolean | null;
   fans: FanConfigEntry[];
   game_rules: GameProfileRule[];
 }
@@ -87,6 +91,49 @@ export interface GpuReport {
   power_mw: number;
 }
 
+export interface GpuOcRange {
+  min_mhz: number;
+  max_mhz: number;
+}
+
+export interface GpuOcState {
+  supported: boolean;
+  core_offset_mhz: number;
+  mem_offset_mhz: number;
+  core_range: GpuOcRange;
+  mem_range: GpuOcRange;
+}
+
+export interface BiosExtras {
+  touchpad_backlight_enabled: boolean | null;
+  boot_sound_enabled: boolean | null;
+  chassis_color: number | null;
+  platform_properties: number | null;
+}
+
+export type GameLauncher =
+  | "steam"
+  | "epic"
+  | "gog"
+  | "xbox"
+  | "ea"
+  | "battle_net"
+  | "ubisoft";
+
+export interface DiscoveredGame {
+  name: string;
+  exe_name: string;
+  install_dir: string;
+  launcher: GameLauncher;
+}
+
+export interface AlienFxDevice {
+  vid: number;
+  pid: number;
+  path: string;
+  product_name: string;
+}
+
 export interface HardwareSnapshot {
   cooling_type: "air" | "liquid" | "unknown";
   active_mode: ThermalMode | null;
@@ -99,6 +146,7 @@ export interface HardwareSnapshot {
   gpu: GpuReport | null;
   mux_enabled: boolean | null;
   intel_boost_enabled: boolean | null;
+  bios_extras?: BiosExtras | null;
 }
 
 export interface ServiceStatus {

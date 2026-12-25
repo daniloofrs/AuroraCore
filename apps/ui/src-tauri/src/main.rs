@@ -59,6 +59,15 @@ fn main() {
             commands::set_mux_switch,
             commands::upsert_game_rule,
             commands::remove_game_rule,
+            commands::get_gpu_oc,
+            commands::set_gpu_oc,
+            commands::set_touchpad_backlight,
+            commands::set_boot_sound,
+            commands::scan_installed_games,
+            commands::toggle_overlay,
+            commands::list_alienfx_devices,
+            commands::set_alienfx_color,
+            commands::set_alienfx_dim,
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event {

@@ -1,4 +1,7 @@
-use auroracore_hw::model::ThermalMode;
+use auroracore_hw::alienfx::{self, AlienFxDevice};
+use auroracore_hw::games::{self, DiscoveredGame};
+use auroracore_hw::model::{GpuOcState, ThermalMode};
+use auroracore_hw::nvapi;
 use auroracore_ipc::config::{FanConfigEntry, GameProfileRule};
 use auroracore_ipc::messages::{IpcRequest, IpcResponse, ServiceStatus};
 use auroracore_ipc::pipe::send_request;
@@ -88,6 +91,88 @@ pub async fn remove_game_rule(exe_name: String) -> Result<(), String> {
     send_expect_ok(IpcRequest::RemoveGameRule(exe_name)).await
 }
 
+#[tauri::command]
+pub async fn get_gpu_oc() -> Result<Option<GpuOcState>, String> {
+    tauri::async_runtime::spawn_blocking(nvapi::read_gpu_oc_state)
+        .await
+        .map_err(|e| format!("GPU OC task join error: {e}"))
+}
+
+#[tauri::command]
+pub async fn set_gpu_oc(core_offset_mhz: i32, mem_offset_mhz: i32) -> Result<GpuOcState, String> {
+    let applied = tauri::async_runtime::spawn_blocking(move || {
+        nvapi::apply_gpu_oc_offsets(core_offset_mhz, mem_offset_mhz)
+    })
+    .await
+    .map_err(|e| format!("GPU OC task join error: {e}"))?
+    .map_err(|e| e.to_string())?;
+
+    send_expect_ok(IpcRequest::SetGpuOcConfig {
+        core_offset_mhz: applied.core_offset_mhz,
+        mem_offset_mhz: applied.mem_offset_mhz,
+    })
+    .await?;
+
+    Ok(applied)
+}
+
+#[tauri::command]
+pub async fn set_touchpad_backlight(enabled: bool) -> Result<(), String> {
+    send_expect_ok(IpcRequest::SetTouchpadBacklight(enabled)).await
+}
+
+#[tauri::command]
+pub async fn set_boot_sound(enabled: bool) -> Result<(), String> {
+    send_expect_ok(IpcRequest::SetBootSound(enabled)).await
+}
+
+#[tauri::command]
+pub async fn scan_installed_games() -> Result<Vec<DiscoveredGame>, String> {
+    tauri::async_runtime::spawn_blocking(games::scan_installed_games)
+        .await
+        .map_err(|e| format!("Game scan task join error: {e}"))
+}
+
+#[tauri::command]
+pub async fn toggle_overlay() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let exe = std::env::current_exe().map_err(|e| format!("current_exe error: {e}"))?;
+        let overlay = exe
+            .parent()
+            .map(|d| d.join("auroracore-overlay.exe"))
+            .ok_or_else(|| "missing executable parent directory".to_string())?;
+        std::process::Command::new(overlay)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("failed to launch auroracore-overlay.exe: {e}"))
+    })
+    .await
+    .map_err(|e| format!("Overlay task join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn list_alienfx_devices() -> Result<Vec<AlienFxDevice>, String> {
+    tauri::async_runtime::spawn_blocking(alienfx::enumerate_devices)
+        .await
+        .map_err(|e| format!("AlienFX task join error: {e}"))
+}
+
+#[tauri::command]
+pub async fn set_alienfx_color(r: u8, g: u8, b: u8) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || alienfx::set_all_color(r, g, b))
+        .await
+        .map_err(|e| format!("AlienFX task join error: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn set_alienfx_dim(percent: u8) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || alienfx::set_all_dim(percent))
+        .await
+        .map_err(|e| format!("AlienFX task join error: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,6 +204,7 @@ mod tests {
                 gpu: None,
                 mux_enabled: Some(true),
                 intel_boost_enabled: Some(true),
+                bios_extras: None,
             },
             config: AuroraConfig::default(),
         });

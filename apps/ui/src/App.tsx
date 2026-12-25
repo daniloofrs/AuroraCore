@@ -4,8 +4,11 @@ import { useCallback, useEffect, useState } from "react";
 import { Card, Row, Segmented, Select, Slider, Toggle } from "./controls";
 import { FanCurveEditor } from "./FanCurveEditor";
 import type {
+  AlienFxDevice,
+  DiscoveredGame,
   FanConfigEntry,
   GameProfileRule,
+  GpuOcState,
   ServiceStatus,
   ThermalMode,
 } from "./types";
@@ -39,8 +42,8 @@ const DEFAULT_MODE_SELECT_OPTIONS: readonly { value: ThermalMode; label: string 
 ];
 
 interface TempSample {
-  cpu: number;
-  gpu: number;
+  cpu: number | null;
+  gpu: number | null;
 }
 
 function SectionIcon({ id }: { id: SectionId }) {
@@ -84,18 +87,24 @@ function SectionIcon({ id }: { id: SectionId }) {
   }
 }
 
-function buildSparklinePath(values: number[], width: number, height: number): string {
-  if (values.length === 0) return "";
+function buildSparklinePath(values: (number | null)[], width: number, height: number): string {
   const min = 30;
   const max = 100;
-  return values
-    .map((val, idx) => {
-      const x = values.length === 1 ? width : (idx / (Math.max(1, values.length - 1))) * width;
-      const clamped = Math.min(max, Math.max(min, val));
-      const y = height - ((clamped - min) / (max - min)) * (height - 8) - 4;
-      return `${idx === 0 ? "M" : "L"} ${x.toFixed(1)} ${y.toFixed(1)}`;
-    })
-    .join(" ");
+  let path = "";
+  let penDown = false;
+  for (let idx = 0; idx < values.length; idx++) {
+    const val = values[idx];
+    if (val === null) {
+      penDown = false;
+      continue;
+    }
+    const x = values.length === 1 ? width : (idx / Math.max(1, values.length - 1)) * width;
+    const clamped = Math.min(max, Math.max(min, val));
+    const y = height - ((clamped - min) / (max - min)) * (height - 8) - 4;
+    path += `${penDown ? " L" : (path ? " M" : "M")} ${x.toFixed(1)} ${y.toFixed(1)}`;
+    penDown = true;
+  }
+  return path.trim();
 }
 
 export function App() {
@@ -107,6 +116,15 @@ export function App() {
   const [newMode, setNewMode] = useState<ThermalMode>("ustt_performance");
   const [newDcMode, setNewDcMode] = useState<ThermalMode>("ustt_cool");
   const [newGMode, setNewGMode] = useState(true);
+  const [gpuOc, setGpuOc] = useState<GpuOcState | null>(null);
+  const [gpuCoreDraft, setGpuCoreDraft] = useState(0);
+  const [gpuMemDraft, setGpuMemDraft] = useState(0);
+  const [discoveredGames, setDiscoveredGames] = useState<DiscoveredGame[]>([]);
+  const [gamesScanned, setGamesScanned] = useState(false);
+  const [fxDevices, setFxDevices] = useState<AlienFxDevice[]>([]);
+  const [fxScanned, setFxScanned] = useState(false);
+  const [fxColor, setFxColor] = useState("#38bdf8");
+  const [fxDim, setFxDim] = useState(100);
 
   const appWindow = getCurrentWindow();
 
@@ -115,8 +133,8 @@ export function App() {
       const next = await invoke<ServiceStatus>("get_status");
       setStatus(next);
       setIpcError(null);
-      const cpuTemp = next.snapshot.sensors[0]?.temp_c ?? next.snapshot.fans[0]?.effective_temp_c ?? 0;
-      const gpuTemp = next.snapshot.gpu?.temp_c ?? next.snapshot.sensors[1]?.temp_c ?? 0;
+      const cpuTemp = next.snapshot.sensors[0]?.temp_c ?? next.snapshot.fans[0]?.effective_temp_c ?? null;
+      const gpuTemp = next.snapshot.gpu?.temp_c ?? next.snapshot.sensors[1]?.temp_c ?? null;
       setHistory((prev) => [...prev.slice(-59), { cpu: cpuTemp, gpu: gpuTemp }]);
     } catch (err) {
       setIpcError(String(err));
@@ -130,6 +148,71 @@ export function App() {
     }, 1000);
     return () => window.clearInterval(timer);
   }, [refresh]);
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        const state = await invoke<GpuOcState | null>("get_gpu_oc");
+        setGpuOc(state);
+        if (state) {
+          setGpuCoreDraft(state.core_offset_mhz);
+          setGpuMemDraft(state.mem_offset_mhz);
+        }
+      } catch {
+        // Optional on-demand NvAPI probe
+      }
+    })();
+  }, []);
+
+  const handleApplyGpuOc = async (core: number, mem: number) => {
+    try {
+      const updated = await invoke<GpuOcState>("set_gpu_oc", {
+        coreOffsetMhz: core,
+        memOffsetMhz: mem,
+      });
+      setGpuOc(updated);
+      setGpuCoreDraft(updated.core_offset_mhz);
+      setGpuMemDraft(updated.mem_offset_mhz);
+      setIpcError(null);
+      await refresh();
+    } catch (err) {
+      setIpcError(String(err));
+    }
+  };
+
+  const handleScanGames = async () => {
+    try {
+      const games = await invoke<DiscoveredGame[]>("scan_installed_games");
+      setDiscoveredGames(games);
+      setGamesScanned(true);
+    } catch (err) {
+      setIpcError(String(err));
+    }
+  };
+
+  const handleScanFx = async () => {
+    try {
+      const devs = await invoke<AlienFxDevice[]>("list_alienfx_devices");
+      setFxDevices(devs);
+      setFxScanned(true);
+    } catch (err) {
+      setIpcError(String(err));
+    }
+  };
+
+  const handleApplyFxColor = async (hex: string) => {
+    setFxColor(hex);
+    const clean = hex.replace("#", "");
+    if (clean.length !== 6) return;
+    const r = Number.parseInt(clean.slice(0, 2), 16);
+    const g = Number.parseInt(clean.slice(2, 4), 16);
+    const b = Number.parseInt(clean.slice(4, 6), 16);
+    try {
+      await invoke("set_alienfx_color", { r, g, b });
+    } catch (err) {
+      setIpcError(String(err));
+    }
+  };
 
   const runCommand = async (cmd: string, args?: Record<string, unknown>) => {
     try {
@@ -351,12 +434,12 @@ export function App() {
               <Card title="Controle Térmico e Silício">
                 <Row
                   label="TCC Offset (Limite de Temperatura)"
-                  hint="Reduz o limite TjMax em 0 a 15 °C para conter picos térmicos"
+                  hint={`Reduz o limite TjMax em 0 a ${status?.snapshot.tcc?.max_offset_c ?? 25} °C para conter picos térmicos`}
                 >
                   <Slider
                     label="TCC Offset"
                     min={0}
-                    max={status?.snapshot.tcc?.max_offset_c ?? 15}
+                    max={status?.snapshot.tcc?.max_offset_c ?? 25}
                     unit="°C"
                     value={status?.config.tcc_offset ?? 0}
                     disabled={!status}
@@ -385,6 +468,71 @@ export function App() {
                     onChange={(enabled) => void runCommand("set_mux_switch", { enabled })}
                   />
                 </Row>
+              </Card>
+
+              <Card title="Overclock de GPU (RTX / NvAPI)">
+                {gpuOc && gpuOc.supported ? (
+                  <>
+                    <Row
+                      label="Core Clock Offset"
+                      hint={`PState P0 Graphics (${gpuOc.core_range.min_mhz} a +${gpuOc.core_range.max_mhz} MHz)`}
+                    >
+                      <Slider
+                        label="Core Clock Offset"
+                        min={gpuOc.core_range.min_mhz}
+                        max={gpuOc.core_range.max_mhz}
+                        unit="MHz"
+                        value={gpuCoreDraft}
+                        disabled={!status}
+                        onChange={setGpuCoreDraft}
+                      />
+                    </Row>
+                    <Row
+                      label="Memory Clock Offset"
+                      hint={`PState P0 Memory (${gpuOc.mem_range.min_mhz} a +${gpuOc.mem_range.max_mhz} MHz)`}
+                    >
+                      <Slider
+                        label="Memory Clock Offset"
+                        min={gpuOc.mem_range.min_mhz}
+                        max={gpuOc.mem_range.max_mhz}
+                        unit="MHz"
+                        value={gpuMemDraft}
+                        disabled={!status}
+                        onChange={setGpuMemDraft}
+                      />
+                    </Row>
+                    <Row
+                      label="Aplicar Offsets"
+                      hint="Power/Thermal Limit travados pelo VBIOS (GpuPowerDisabled)"
+                    >
+                      <div className="push-group">
+                        <button
+                          type="button"
+                          className="push push-primary"
+                          disabled={!status}
+                          onClick={() => void handleApplyGpuOc(gpuCoreDraft, gpuMemDraft)}
+                        >
+                          Aplicar
+                        </button>
+                        <button
+                          type="button"
+                          className="push"
+                          disabled={!status}
+                          onClick={() => void handleApplyGpuOc(0, 0)}
+                        >
+                          Resetar (0 MHz)
+                        </button>
+                      </div>
+                    </Row>
+                  </>
+                ) : (
+                  <Row
+                    label="NvAPI indisponível"
+                    hint="nvapi64.dll não reportou faixas editáveis de PState P0."
+                  >
+                    <span className="mono">—</span>
+                  </Row>
+                )}
               </Card>
 
               <Card title="Fonte AC & Bateria">
@@ -451,6 +599,41 @@ export function App() {
                     Adicionar
                   </button>
                 </form>
+              </Card>
+
+              <Card title="Jogos Instalados (Scanner Automático)">
+                <Row
+                  label="Detectar jogos Steam / Epic / GOG / Xbox"
+                  hint="Preenche o campo .exe acima com um clique"
+                >
+                  <button
+                    type="button"
+                    className="push"
+                    onClick={() => void handleScanGames()}
+                  >
+                    Escanear jogos
+                  </button>
+                </Row>
+                {gamesScanned && discoveredGames.length === 0 ? (
+                  <Row label="Nenhum jogo encontrado" hint="Verifique suas bibliotecas ou adicione o .exe manualmente.">
+                    <span />
+                  </Row>
+                ) : null}
+                {discoveredGames.map((game) => (
+                  <Row
+                    key={`${game.launcher}-${game.exe_name}`}
+                    label={game.name}
+                    hint={`${game.launcher.toUpperCase()} · ${game.exe_name}`}
+                  >
+                    <button
+                      type="button"
+                      className="push"
+                      onClick={() => setNewExe(game.exe_name)}
+                    >
+                      Usar
+                    </button>
+                  </Row>
+                ))}
               </Card>
 
               <Card title="Regras Ativas">
@@ -528,6 +711,104 @@ export function App() {
                     onChange={(mode) => void runCommand("set_default_mode", { ac: false, mode })}
                   />
                 </Row>
+                <Row
+                  label="Overlay HUD (In-Game)"
+                  hint="Janela Win32 click-through leve com CPU/GPU/RPM (0 MB quando fechada)"
+                >
+                  <button
+                    type="button"
+                    className="push"
+                    onClick={() => void invoke("toggle_overlay")}
+                  >
+                    Alternar Overlay
+                  </button>
+                </Row>
+              </Card>
+
+              <Card title="Extras da BIOS (WMI)">
+                <Row
+                  label="Iluminação do Touchpad"
+                  hint="TouchpadBacklightStatus via AWCCWmiMethodFunction"
+                >
+                  <Toggle
+                    label="Iluminação do Touchpad"
+                    checked={
+                      status?.snapshot.bios_extras?.touchpad_backlight_enabled ??
+                      status?.config.touchpad_backlight_enabled ??
+                      undefined
+                    }
+                    disabled={!status || status.snapshot.bios_extras?.touchpad_backlight_enabled === null}
+                    onChange={(enabled) => void runCommand("set_touchpad_backlight", { enabled })}
+                  />
+                </Row>
+                <Row
+                  label="Som de Boot da BIOS"
+                  hint="SystemSoundBootupAnimationStatus via AWCCWmiMethodFunction"
+                >
+                  <Toggle
+                    label="Som de Boot"
+                    checked={
+                      status?.snapshot.bios_extras?.boot_sound_enabled ??
+                      status?.config.boot_sound_enabled ??
+                      undefined
+                    }
+                    disabled={!status || status.snapshot.bios_extras?.boot_sound_enabled === null}
+                    onChange={(enabled) => void runCommand("set_boot_sound", { enabled })}
+                  />
+                </Row>
+                {status?.snapshot.bios_extras?.chassis_color !== null &&
+                status?.snapshot.bios_extras?.chassis_color !== undefined ? (
+                  <Row label="Cor do Chassi / Plataforma" hint="ReadChassisColor & ReadPlatformProperties">
+                    <span className="mono">
+                      #{status.snapshot.bios_extras.chassis_color} · 0x
+                      {(status.snapshot.bios_extras.platform_properties ?? 0).toString(16)}
+                    </span>
+                  </Row>
+                ) : null}
+              </Card>
+
+              <Card title="AlienFX (Periféricos Externos)">
+                <Row
+                  label="Dispositivos VID_187C"
+                  hint="O AC16250 não possui MCU RGB interno; útil para mouse/teclado Dell/Alienware"
+                >
+                  <button type="button" className="push" onClick={() => void handleScanFx()}>
+                    Detectar AlienFX
+                  </button>
+                </Row>
+                {fxScanned && fxDevices.length === 0 ? (
+                  <Row
+                    label="Nenhum periférico externo AlienFX (VID_187C) detectado"
+                    hint="Teclado padrão do AC16250 controlado via BIOS (Fn+F7)."
+                  >
+                    <span />
+                  </Row>
+                ) : null}
+                {fxDevices.length > 0 ? (
+                  <>
+                    <Row label="Cor Estática" hint={`${fxDevices.length} dispositivo(s) conectado(s)`}>
+                      <input
+                        type="color"
+                        aria-label="Cor AlienFX"
+                        value={fxColor}
+                        onChange={(e) => void handleApplyFxColor(e.target.value)}
+                      />
+                    </Row>
+                    <Row label="Brilho AlienFX" hint="0 a 100%">
+                      <Slider
+                        label="Brilho AlienFX"
+                        min={0}
+                        max={100}
+                        unit="%"
+                        value={fxDim}
+                        onChange={(pct) => {
+                          setFxDim(pct);
+                          void invoke("set_alienfx_dim", { percent: pct });
+                        }}
+                      />
+                    </Row>
+                  </>
+                ) : null}
               </Card>
 
               <Card title="Arquitetura & Comunicação">
