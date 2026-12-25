@@ -1,5 +1,4 @@
 use auroracore_hw::backend::AuroraHardware;
-use auroracore_hw::nvml::NvmlProbe;
 use auroracore_hw::wmi::ComWmiTransport;
 use auroracore_ipc::config::AuroraConfig;
 use auroracore_ipc::pipe::{PipeServer, PIPE_NAME};
@@ -116,8 +115,7 @@ where
     let config_path = resolve_config_path();
     let config = AuroraConfig::load_or_default(&config_path).map_err(|e| e.to_string())?;
     let transport = ComWmiTransport::new().map_err(|e| e.to_string())?;
-    let hardware =
-        AuroraHardware::new_with_transport(transport, NvmlProbe::load()).map_err(|e| e.to_string())?;
+    let hardware = AuroraHardware::new_with_transport(transport, None).map_err(|e| e.to_string())?;
     let coordinator = Arc::new(ServiceCoordinator::new(
         hardware,
         config,

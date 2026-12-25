@@ -34,13 +34,21 @@ fn main() -> ExitCode {
     }
 
     let req = command_to_request(&cmd);
-    let resp = match send_request(&req) {
+    let mut resp = match send_request(&req) {
         Ok(resp) => resp,
         Err(err) => {
             eprintln!("IPC error: {err}");
             return ExitCode::FAILURE;
         }
     };
+
+    if matches!(cmd, CliCommand::Status { .. }) {
+        if let IpcResponse::Status(ref mut status) = resp {
+            if status.snapshot.gpu.is_none() {
+                status.snapshot.gpu = auroracore_hw::nvml::read_gpu_report();
+            }
+        }
+    }
 
     match render_response(&cmd, resp) {
         Ok(output) => {
@@ -146,14 +154,18 @@ fn format_status(status: &ServiceStatus) -> String {
         let _ = writeln!(out, "Sensor {}: {} C", sensor.id, sensor.temp_c);
     }
     if let Some(ref gpu) = status.snapshot.gpu {
+        let power_str = if gpu.power_mw > 0 {
+            format!(", {:.1} W", gpu.power_mw as f64 / 1000.0)
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
-            "GPU ({}): {} C, {}% util, {} MHz, {} W",
+            "GPU ({}): {} C, {}% util, {} MHz{power_str}",
             gpu.name,
             gpu.temp_c,
             gpu.utilization_percent,
-            gpu.graphics_clock_mhz,
-            gpu.power_mw / 1000
+            gpu.graphics_clock_mhz
         );
     }
     out.trim_end().to_string()

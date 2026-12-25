@@ -7,10 +7,15 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 
 if (-not $SkipBuild) {
-    Write-Host "Building workspace release binaries..."
-    cargo build --manifest-path (Join-Path $RepoRoot "Cargo.toml") --workspace --release
-    if ($LASTEXITCODE -ne 0) {
-        throw "Workspace release build failed ($LASTEXITCODE)"
+    $runningLocked = Get-Process -Name "auroracore-service", "auroracore-tray" -ErrorAction SilentlyContinue
+    if ($runningLocked) {
+        Write-Host "Service/tray already running; skipping release build to avoid binary file lock (pass -SkipBuild to silence)." -ForegroundColor Yellow
+    } else {
+        Write-Host "Building workspace release binaries..."
+        cargo build --manifest-path (Join-Path $RepoRoot "Cargo.toml") --workspace --release
+        if ($LASTEXITCODE -ne 0) {
+            throw "Workspace release build failed ($LASTEXITCODE)"
+        }
     }
 }
 

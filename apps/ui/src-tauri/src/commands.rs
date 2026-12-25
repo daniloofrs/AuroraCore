@@ -26,11 +26,21 @@ async fn send_expect_ok(req: IpcRequest) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn get_status() -> Result<ServiceStatus, String> {
-    match send_blocking(IpcRequest::GetStatus).await? {
-        IpcResponse::Status(status) => Ok(status),
-        IpcResponse::Error(msg) => Err(msg),
-        other => Err(format!("unexpected IPC response: {other:?}")),
-    }
+    tauri::async_runtime::spawn_blocking(|| {
+        let resp = send_request(&IpcRequest::GetStatus).map_err(|e| format!("IPC error: {e}"))?;
+        match resp {
+            IpcResponse::Status(mut status) => {
+                if status.snapshot.gpu.is_none() {
+                    status.snapshot.gpu = auroracore_hw::nvml::read_gpu_report();
+                }
+                Ok(status)
+            }
+            IpcResponse::Error(msg) => Err(msg),
+            other => Err(format!("unexpected IPC response: {other:?}")),
+        }
+    })
+    .await
+    .map_err(|e| format!("IPC task join error: {e}"))?
 }
 
 #[tauri::command]

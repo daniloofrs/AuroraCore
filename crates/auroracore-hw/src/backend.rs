@@ -246,12 +246,20 @@ impl<T: WmiTransport> HardwareBackend for AuroraHardware<T> {
                 .invoke_awcc("Thermal_Information", encode_fan_rpm(fan.id)?)
                 .and_then(decode_wmi_argr)
                 .unwrap_or(0);
-            let percent = self
+            let raw_percent = self
                 .transport
                 .invoke_awcc("Thermal_Information", encode_fan_percent(fan.id)?)
                 .and_then(decode_wmi_argr)
                 .map(|v| v.min(100) as u8)
                 .unwrap_or(0);
+            let percent = if fan.max_rpm > 0
+                && raw_percent >= 100
+                && rpm < (fan.max_rpm * 95 / 100)
+            {
+                ((u64::from(rpm) * 100) / u64::from(fan.max_rpm)).min(100) as u8
+            } else {
+                raw_percent
+            };
             let effective_temp_c = fan
                 .sensor_ids
                 .iter()
@@ -551,5 +559,18 @@ mod tests {
         let hw = AuroraHardware::new_with_transport(mock2, None).unwrap();
         let snap = hw.poll_snapshot().unwrap();
         assert!(snap.power.is_none());
+    }
+
+    #[test]
+    fn test_fan_percent_falls_back_to_rpm_ratio_when_bios_reports_100_at_low_rpm() {
+        let mut mock = ac16250_mock();
+        mock.awcc_responses
+            .insert(("Thermal_Information", (50 << 8) | 0x05), 1800);
+        mock.awcc_responses
+            .insert(("Thermal_Information", (50 << 8) | 0x06), 100);
+        let hw = AuroraHardware::new_with_transport(mock, None).unwrap();
+        let snap = hw.poll_snapshot().unwrap();
+        assert_eq!(snap.fans[0].rpm, 1800);
+        assert_eq!(snap.fans[0].percent, 30);
     }
 }

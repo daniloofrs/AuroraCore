@@ -93,18 +93,18 @@ impl NvmlProbe {
                 .unwrap_or(0);
 
             let mut graphics_clock_mhz = 0u32;
-            let _ = self
-                .lib
-                .get::<NvmlGetClockFn>(b"nvmlDeviceGetClockInfo\0")
-                .ok()
-                .map(|f| f(device, NVML_CLOCK_GRAPHICS, &mut graphics_clock_mhz));
+            if let Ok(get_clock) = self.lib.get::<NvmlGetClockFn>(b"nvmlDeviceGetClockInfo\0") {
+                if get_clock(device, NVML_CLOCK_GRAPHICS, &mut graphics_clock_mhz) != NVML_SUCCESS {
+                    graphics_clock_mhz = 0;
+                }
+            }
 
             let mut power_mw = 0u32;
-            let _ = self
-                .lib
-                .get::<NvmlGetPowerFn>(b"nvmlDeviceGetPowerUsage\0")
-                .ok()
-                .map(|f| f(device, &mut power_mw));
+            if let Ok(get_power) = self.lib.get::<NvmlGetPowerFn>(b"nvmlDeviceGetPowerUsage\0") {
+                if get_power(device, &mut power_mw) != NVML_SUCCESS || power_mw > 300_000 {
+                    power_mw = 0;
+                }
+            }
 
             Some(GpuReport {
                 name,

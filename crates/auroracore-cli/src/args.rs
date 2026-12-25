@@ -127,16 +127,16 @@ fn parse_fan(rest: &[String]) -> Result<CliCommand, String> {
 fn parse_tcc_cmd(rest: &[String]) -> Result<CliCommand, String> {
     match rest {
         [val] => parse_tcc_value(val).map(CliCommand::SetTcc),
-        _ => Err("usage: auroracore-cli tcc <0..15>".to_string()),
+        _ => Err("usage: auroracore-cli tcc <0..30>".to_string()),
     }
 }
 
 fn parse_tcc_value(val: &str) -> Result<u8, String> {
     let offset = val
         .parse::<u8>()
-        .map_err(|_| format!("invalid TCC offset '{val}': expected 0..=15"))?;
-    if offset > 15 {
-        return Err(format!("TCC offset {offset} out of range 0..=15"));
+        .map_err(|_| format!("invalid TCC offset '{val}': expected 0..=30"))?;
+    if offset > 30 {
+        return Err(format!("TCC offset {offset} out of range 0..=30"));
     }
     Ok(offset)
 }
@@ -287,10 +287,10 @@ mod tests {
             Ok(CliCommand::SetTcc(0))
         );
         assert_eq!(
-            parse_args(&["tcc".into(), "15".into()]),
-            Ok(CliCommand::SetTcc(15))
+            parse_args(&["tcc".into(), "25".into()]),
+            Ok(CliCommand::SetTcc(25))
         );
-        assert!(parse_args(&["tcc".into(), "16".into()]).is_err());
+        assert!(parse_args(&["tcc".into(), "31".into()]).is_err());
 
         assert_eq!(
             parse_args(&["boost".into(), "on".into()]),
@@ -351,7 +351,7 @@ mod tests {
             "game.exe".into(),
             "performance".into(),
             "cool".into(),
-            "16".into(),
+            "31".into(),
         ])
         .is_err());
         assert_eq!(
