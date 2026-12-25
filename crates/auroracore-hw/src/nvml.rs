@@ -1,6 +1,8 @@
 use crate::model::GpuReport;
+use libloading::os::windows::{Library as WinLibrary, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use libloading::Library;
 use std::ffi::{c_void, CStr};
+use std::path::PathBuf;
 
 const NVML_SUCCESS: i32 = 0;
 const NVML_TEMPERATURE_GPU: u32 = 0;
@@ -27,10 +29,19 @@ pub struct NvmlProbe {
 }
 
 impl NvmlProbe {
-    /// Attempts to load `nvml.dll` and initialize NVML. Returns `None` if unavailable.
+    /// Attempts to load `%SystemRoot%\System32\nvml.dll` and initialize NVML. Returns `None` if unavailable.
     pub fn load() -> Option<Self> {
+        let system_root = std::env::var_os("SystemRoot")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)?;
+        let nvml_path = system_root.join("System32").join("nvml.dll");
+        if !nvml_path.is_file() {
+            return None;
+        }
         unsafe {
-            let lib = Library::new("nvml.dll").ok()?;
+            let win_lib =
+                WinLibrary::load_with_flags(&nvml_path, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+            let lib: Library = win_lib.into();
             let init: libloading::Symbol<NvmlInitFn> = lib.get(b"nvmlInit_v2\0").ok()?;
             if init() != NVML_SUCCESS {
                 return None;

@@ -1,5 +1,6 @@
 use crate::model::HwError;
-use std::sync::Mutex;
+use std::sync::mpsc::{self, SyncSender};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows::core::{BSTR, HRESULT, VARIANT};
@@ -27,29 +28,139 @@ pub trait WmiTransport: Send + Sync {
     fn invoke_ddv(&self, method: &str, arg2: u32) -> Result<u32, HwError>;
 }
 
-/// Live Windows COM WMI transport targeting `root\WMI` with serialized >=5ms pacing.
+enum WmiTarget {
+    Awcc,
+    Ddv,
+}
+
+struct WmiRequest {
+    target: WmiTarget,
+    method: String,
+    arg2: u32,
+    reply: SyncSender<Result<u32, HwError>>,
+}
+
+/// Live Windows COM WMI transport targeting `root\WMI` with a persistent worker session,
+/// cached DDV `__RELPATH`, reconnect-on-error, and serialized >=5ms pacing.
 pub struct ComWmiTransport {
-    pacing: Mutex<Instant>,
+    tx: Option<mpsc::Sender<WmiRequest>>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl ComWmiTransport {
-    /// Creates a new `ComWmiTransport` after verifying COM initialization.
+    /// Creates a new `ComWmiTransport` backed by a dedicated persistent MTA COM worker thread.
     pub fn new() -> Result<Self, HwError> {
-        let _guard = ComScope::enter()?;
-        Ok(Self {
-            pacing: Mutex::new(Instant::now() - MIN_THERMAL_PACING),
-        })
+        let (tx, rx) = mpsc::channel::<WmiRequest>();
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), HwError>>(1);
+
+        let worker = std::thread::Builder::new()
+            .name("auroracore-wmi".to_string())
+            .spawn(move || {
+                // Keep `_com` declared before `session` so COM interfaces drop before `CoUninitialize`.
+                let _com = match ComScope::enter() {
+                    Ok(guard) => {
+                        let _ = init_tx.send(Ok(()));
+                        guard
+                    }
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err));
+                        return;
+                    }
+                };
+
+                let mut session: Option<IWbemServices> = None;
+                let mut ddv_relpath: Option<String> = None;
+                let mut last_call = Instant::now() - MIN_THERMAL_PACING;
+
+                while let Ok(req) = rx.recv() {
+                    let elapsed = last_call.elapsed();
+                    if elapsed < MIN_THERMAL_PACING {
+                        std::thread::sleep(MIN_THERMAL_PACING - elapsed);
+                    }
+                    let result = Self::execute_with_reconnect(
+                        &mut session,
+                        &mut ddv_relpath,
+                        req.target,
+                        &req.method,
+                        req.arg2,
+                    );
+                    last_call = Instant::now();
+                    let _ = req.reply.send(result);
+                }
+
+                drop(ddv_relpath);
+                drop(session);
+            })
+            .map_err(|e| HwError::Wmi(format!("failed to spawn WMI worker thread: {e}")))?;
+
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                tx: Some(tx),
+                worker: Some(worker),
+            }),
+            Ok(Err(err)) => {
+                let _ = worker.join();
+                Err(err)
+            }
+            Err(err) => {
+                let _ = worker.join();
+                Err(HwError::Wmi(format!("WMI worker initialization failed: {err}")))
+            }
+        }
     }
 
-    fn with_paced_services<F>(&self, op: F) -> Result<u32, HwError>
-    where
-        F: FnOnce(&IWbemServices) -> Result<u32, HwError>,
-    {
-        run_paced(&self.pacing, || {
-            let _guard = ComScope::enter()?;
-            let services = Self::connect_services()?;
-            op(&services)
+    fn send(&self, target: WmiTarget, method: &str, arg2: u32) -> Result<u32, HwError> {
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or_else(|| HwError::Wmi("WMI transport is shut down".to_string()))?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send(WmiRequest {
+            target,
+            method: method.to_owned(),
+            arg2,
+            reply: reply_tx,
         })
+        .map_err(|_| HwError::Wmi("WMI worker thread exited".to_string()))?;
+        reply_rx
+            .recv()
+            .map_err(|_| HwError::Wmi("WMI worker dropped reply channel".to_string()))?
+    }
+
+    fn execute_with_reconnect(
+        session: &mut Option<IWbemServices>,
+        ddv_relpath: &mut Option<String>,
+        target: WmiTarget,
+        method: &str,
+        arg2: u32,
+    ) -> Result<u32, HwError> {
+        for attempt in 0..2 {
+            if session.is_none() {
+                *session = Some(Self::connect_services()?);
+            }
+            let services = session.as_ref().expect("session initialized above");
+            let res = match target {
+                WmiTarget::Awcc => {
+                    Self::exec_u32_method(services, AWCC_CLASS, AWCC_INSTANCE, method, arg2)
+                }
+                WmiTarget::Ddv => {
+                    if ddv_relpath.is_none() {
+                        *ddv_relpath = Some(Self::first_instance_path(services, DDV_CLASS)?);
+                    }
+                    let path = ddv_relpath.as_deref().expect("ddv_relpath initialized above");
+                    Self::exec_u32_method(services, DDV_CLASS, path, method, arg2)
+                }
+            };
+            match res {
+                Ok(val) => return Ok(val),
+                Err(_) if attempt == 0 => {
+                    *session = None;
+                    *ddv_relpath = None;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!("loop returns on attempt 1")
     }
 
     fn connect_services() -> Result<IWbemServices, HwError> {
@@ -194,20 +305,25 @@ impl ComWmiTransport {
 
 impl WmiTransport for ComWmiTransport {
     fn invoke_awcc(&self, method: &str, arg2: u32) -> Result<u32, HwError> {
-        self.with_paced_services(|services| {
-            Self::exec_u32_method(services, AWCC_CLASS, AWCC_INSTANCE, method, arg2)
-        })
+        self.send(WmiTarget::Awcc, method, arg2)
     }
 
     fn invoke_ddv(&self, method: &str, arg2: u32) -> Result<u32, HwError> {
-        self.with_paced_services(|services| {
-            let instance_path = Self::first_instance_path(services, DDV_CLASS)?;
-            Self::exec_u32_method(services, DDV_CLASS, &instance_path, method, arg2)
-        })
+        self.send(WmiTarget::Ddv, method, arg2)
     }
 }
 
-fn run_paced<F, R>(pacing: &Mutex<Instant>, op: F) -> R
+impl Drop for ComWmiTransport {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[cfg(test)]
+fn run_paced<F, R>(pacing: &std::sync::Mutex<Instant>, op: F) -> R
 where
     F: FnOnce() -> R,
 {
@@ -266,7 +382,7 @@ fn extract_u32(var: &VARIANT, method: &str) -> Result<u32, HwError> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn test_run_paced_serializes_concurrent_calls_and_enforces_spacing() {

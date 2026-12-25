@@ -15,6 +15,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 const GPU_COOLER_FAN_ID: u8 = 51;
+const MAX_SENSORS_PER_FAN: u32 = 48;
+const MAX_POWER_ADAPTERS: u32 = 8;
 
 /// Abstraction over hardware discovery, telemetry polling, and thermal/power controls.
 pub trait HardwareBackend: Send + Sync {
@@ -82,6 +84,11 @@ impl<T: WmiTransport> AuroraHardware<T> {
                         .invoke_awcc("GetFanSensors", encode_fan_sensor_count(id)?)
                         .and_then(decode_wmi_argr)
                         .unwrap_or(0);
+                    if sensor_count > MAX_SENSORS_PER_FAN {
+                        return Err(HwError::InvalidArgument(format!(
+                            "fan {id} reported {sensor_count} sensors (max {MAX_SENSORS_PER_FAN})"
+                        )));
+                    }
 
                     let mut fan_sensors = Vec::with_capacity(sensor_count as usize);
                     for s_idx in 0..sensor_count {
@@ -170,6 +177,9 @@ impl<T: WmiTransport> AuroraHardware<T> {
             .invoke_awcc("PowerInformation", 1)
             .and_then(decode_wmi_argr)
             .ok()?;
+        if adapter_count > MAX_POWER_ADAPTERS {
+            return None;
+        }
         let mut watts = Vec::with_capacity(adapter_count as usize);
         for idx in 0..adapter_count {
             let w = self
@@ -524,5 +534,22 @@ mod tests {
             .insert(("Thermal_Information", 0x02), 0xFFFF_FFFF);
         let res = AuroraHardware::new_with_transport(mock, None);
         assert!(matches!(res, Err(HwError::UnsupportedOrFailed)));
+    }
+
+    #[test]
+    fn test_excessive_sensor_and_adapter_counts_bounded() {
+        let mut mock = ac16250_mock();
+        mock.awcc_responses
+            .insert(("GetFanSensors", (50 << 8) | 0x01), MAX_SENSORS_PER_FAN + 1);
+        let res = AuroraHardware::new_with_transport(mock, None);
+        assert!(matches!(res, Err(HwError::InvalidArgument(_))));
+
+        let mut mock2 = ac16250_mock();
+        mock2
+            .awcc_responses
+            .insert(("PowerInformation", 1), MAX_POWER_ADAPTERS + 1);
+        let hw = AuroraHardware::new_with_transport(mock2, None).unwrap();
+        let snap = hw.poll_snapshot().unwrap();
+        assert!(snap.power.is_none());
     }
 }
