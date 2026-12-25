@@ -16,7 +16,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
-    RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEKEYBOARD,
+    RAWKEYBOARD, RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEKEYBOARD,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -133,7 +133,12 @@ unsafe fn handle_raw_input(lparam: LPARAM) {
         return;
     }
 
-    let mut buffer = vec![0u64; (size as usize).div_ceil(std::mem::size_of::<u64>())];
+    let mut buffer = vec![
+        0u64;
+        (size as usize)
+            .max(std::mem::size_of::<RAWINPUT>())
+            .div_ceil(std::mem::size_of::<u64>())
+    ];
     let written = GetRawInputData(
         hraw,
         RID_INPUT,
@@ -141,13 +146,16 @@ unsafe fn handle_raw_input(lparam: LPARAM) {
         &mut size,
         header_size,
     );
-    if written == u32::MAX || (written as usize) < std::mem::size_of::<RAWINPUT>() {
+    if written == u32::MAX || (written as usize) < std::mem::size_of::<RAWINPUTHEADER>() {
         return;
     }
 
-    // SAFETY: `buffer` is `u64`-aligned (8-byte) and holds at least `size_of::<RAWINPUT>()` bytes.
+    // SAFETY: `buffer` is `u64`-aligned and at least `size_of::<RAWINPUT>()` bytes long.
     let raw = &*(buffer.as_ptr().cast::<RAWINPUT>());
     if raw.header.dwType != RIM_TYPEKEYBOARD.0 {
+        return;
+    }
+    if (written as usize) < std::mem::size_of::<RAWINPUTHEADER>() + std::mem::size_of::<RAWKEYBOARD>() {
         return;
     }
 
