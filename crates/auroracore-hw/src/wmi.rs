@@ -41,13 +41,15 @@ impl ComWmiTransport {
         })
     }
 
-    fn enforce_pacing(&self) {
-        let mut last = self.pacing.lock().unwrap_or_else(|e| e.into_inner());
-        let elapsed = last.elapsed();
-        if elapsed < MIN_THERMAL_PACING {
-            std::thread::sleep(MIN_THERMAL_PACING - elapsed);
-        }
-        *last = Instant::now();
+    fn with_paced_services<F>(&self, op: F) -> Result<u32, HwError>
+    where
+        F: FnOnce(&IWbemServices) -> Result<u32, HwError>,
+    {
+        run_paced(&self.pacing, || {
+            let _guard = ComScope::enter()?;
+            let services = Self::connect_services()?;
+            op(&services)
+        })
     }
 
     fn connect_services() -> Result<IWbemServices, HwError> {
@@ -192,19 +194,31 @@ impl ComWmiTransport {
 
 impl WmiTransport for ComWmiTransport {
     fn invoke_awcc(&self, method: &str, arg2: u32) -> Result<u32, HwError> {
-        self.enforce_pacing();
-        let _guard = ComScope::enter()?;
-        let services = Self::connect_services()?;
-        Self::exec_u32_method(&services, AWCC_CLASS, AWCC_INSTANCE, method, arg2)
+        self.with_paced_services(|services| {
+            Self::exec_u32_method(services, AWCC_CLASS, AWCC_INSTANCE, method, arg2)
+        })
     }
 
     fn invoke_ddv(&self, method: &str, arg2: u32) -> Result<u32, HwError> {
-        self.enforce_pacing();
-        let _guard = ComScope::enter()?;
-        let services = Self::connect_services()?;
-        let instance_path = Self::first_instance_path(&services, DDV_CLASS)?;
-        Self::exec_u32_method(&services, DDV_CLASS, &instance_path, method, arg2)
+        self.with_paced_services(|services| {
+            let instance_path = Self::first_instance_path(services, DDV_CLASS)?;
+            Self::exec_u32_method(services, DDV_CLASS, &instance_path, method, arg2)
+        })
     }
+}
+
+fn run_paced<F, R>(pacing: &Mutex<Instant>, op: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    let mut last = pacing.lock().unwrap_or_else(|e| e.into_inner());
+    let elapsed = last.elapsed();
+    if elapsed < MIN_THERMAL_PACING {
+        std::thread::sleep(MIN_THERMAL_PACING - elapsed);
+    }
+    let result = op();
+    *last = Instant::now();
+    result
 }
 
 struct ComScope {
@@ -245,5 +259,58 @@ fn extract_u32(var: &VARIANT, method: &str) -> Result<u32, HwError> {
         Err(HwError::Wmi(format!(
             "unexpected VARIANT value {var:?} for argr in {method}"
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn test_run_paced_serializes_concurrent_calls_and_enforces_spacing() {
+        let pacing = Arc::new(Mutex::new(Instant::now() - MIN_THERMAL_PACING));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let intervals = Arc::new(Mutex::new(Vec::<(Instant, Instant)>::new()));
+
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let pacing = Arc::clone(&pacing);
+                let in_flight = Arc::clone(&in_flight);
+                let intervals = Arc::clone(&intervals);
+                std::thread::spawn(move || {
+                    run_paced(&pacing, || {
+                        let active = in_flight.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(active, 0, "concurrent WMI calls must be serialized");
+                        let start = Instant::now();
+                        std::thread::sleep(Duration::from_millis(2));
+                        let end = Instant::now();
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                        intervals.lock().unwrap().push((start, end));
+                    });
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let recorded = intervals.lock().unwrap();
+        assert_eq!(recorded.len(), 4);
+        for pair in recorded.windows(2) {
+            let prev_end = pair[0].1;
+            let next_start = pair[1].0;
+            assert!(
+                next_start >= prev_end,
+                "calls overlapped: next_start={next_start:?}, prev_end={prev_end:?}"
+            );
+            assert!(
+                next_start.duration_since(prev_end) >= Duration::from_millis(4),
+                "insufficient pacing between calls: {:?}",
+                next_start.duration_since(prev_end)
+            );
+        }
     }
 }
