@@ -1,4 +1,5 @@
 pub mod backend;
+pub mod curve;
 pub mod ddv;
 pub mod model;
 pub mod nvml;
