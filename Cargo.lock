@@ -17,6 +17,7 @@ version = "0.1.0"
 dependencies = [
  "libloading",
  "serde",
+ "serde_json",
  "windows",
 ]
 
@@ -28,6 +29,15 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
+ "windows",
+]
+
+[[package]]
+name = "auroracore-overlay"
+version = "0.1.0"
+dependencies = [
+ "auroracore-hw",
+ "auroracore-ipc",
  "windows",
 ]
 

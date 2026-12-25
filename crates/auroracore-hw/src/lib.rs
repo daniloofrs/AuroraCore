@@ -1,7 +1,10 @@
+pub mod alienfx;
 pub mod backend;
 pub mod curve;
 pub mod ddv;
+pub mod games;
 pub mod model;
+pub mod nvapi;
 pub mod nvml;
 pub mod protocol;
 pub mod wmi;

@@ -1,14 +1,15 @@
 use crate::ddv;
 use crate::model::{
-    ControlEntry, CoolingType, FanReading, FanSpec, HardwareSnapshot, HwError, PowerAdapterState,
-    SensorReading, TccState, ThermalMode,
+    BiosExtras, ControlEntry, CoolingType, FanReading, FanSpec, HardwareSnapshot, HwError,
+    PowerAdapterState, SensorReading, TccState, ThermalMode,
 };
 use crate::nvml::NvmlProbe;
 use crate::protocol::{
-    decode_control_counts, decode_control_entry, decode_wmi_argr, encode_control_by_index,
-    encode_fan_max_rpm, encode_fan_min_rpm, encode_fan_offset, encode_fan_percent, encode_fan_rpm,
-    encode_fan_sensor_at, encode_fan_sensor_count, encode_intel_boost_set, encode_mux_set,
-    encode_sensor_temp, encode_tcc_set, encode_thermal_mode,
+    decode_control_counts, decode_control_entry, decode_wmi_argr, encode_boot_sound_set,
+    encode_control_by_index, encode_fan_max_rpm, encode_fan_min_rpm, encode_fan_offset,
+    encode_fan_percent, encode_fan_rpm, encode_fan_sensor_at, encode_fan_sensor_count,
+    encode_intel_boost_set, encode_mux_set, encode_sensor_temp, encode_tcc_set,
+    encode_thermal_mode, encode_touchpad_backlight_set,
 };
 use crate::wmi::WmiTransport;
 use std::collections::HashMap;
@@ -28,6 +29,12 @@ pub trait HardwareBackend: Send + Sync {
     fn set_tcc_offset(&self, offset: u8) -> Result<(), HwError>;
     fn set_mux_switch(&self, enable: bool) -> Result<(), HwError>;
     fn set_intel_boost(&self, enable: bool) -> Result<(), HwError>;
+    fn set_touchpad_backlight(&self, _enable: bool) -> Result<(), HwError> {
+        Err(HwError::UnsupportedOrFailed)
+    }
+    fn set_boot_sound(&self, _enable: bool) -> Result<(), HwError> {
+        Err(HwError::UnsupportedOrFailed)
+    }
 }
 
 /// Alienware 16 Aurora hardware backend backed by a [`WmiTransport`] and optional [`NvmlProbe`].
@@ -40,6 +47,8 @@ pub struct AuroraHardware<T: WmiTransport> {
     fans: Vec<FanSpec>,
     sensor_ids: Vec<u8>,
     supported_modes: Vec<ThermalMode>,
+    chassis_color: Option<u32>,
+    platform_properties: Option<u32>,
 }
 
 impl<T: WmiTransport> AuroraHardware<T> {
@@ -117,6 +126,15 @@ impl<T: WmiTransport> AuroraHardware<T> {
             }
         }
 
+        let chassis_color = transport
+            .invoke_awcc("ReadChassisColor", 0)
+            .and_then(decode_wmi_argr)
+            .ok();
+        let platform_properties = transport
+            .invoke_awcc("ReadPlatformProperties", 0)
+            .and_then(decode_wmi_argr)
+            .ok();
+
         Ok(Self {
             transport,
             nvml,
@@ -126,6 +144,8 @@ impl<T: WmiTransport> AuroraHardware<T> {
             fans,
             sensor_ids,
             supported_modes,
+            chassis_color,
+            platform_properties,
         })
     }
 
@@ -274,6 +294,22 @@ impl<T: WmiTransport> HardwareBackend for AuroraHardware<T> {
         }
 
         let active_mode = *self.active_mode.lock().unwrap_or_else(|e| e.into_inner());
+        let touchpad_backlight_enabled = self.read_switch("TouchpadBacklightStatus");
+        let boot_sound_enabled = self.read_switch("SystemSoundBootupAnimationStatus");
+        let bios_extras = if touchpad_backlight_enabled.is_some()
+            || boot_sound_enabled.is_some()
+            || self.chassis_color.is_some()
+            || self.platform_properties.is_some()
+        {
+            Some(BiosExtras {
+                touchpad_backlight_enabled,
+                boot_sound_enabled,
+                chassis_color: self.chassis_color,
+                platform_properties: self.platform_properties,
+            })
+        } else {
+            None
+        };
 
         Ok(HardwareSnapshot {
             cooling_type: self.cooling_type,
@@ -287,6 +323,7 @@ impl<T: WmiTransport> HardwareBackend for AuroraHardware<T> {
             gpu: self.nvml.as_ref().and_then(NvmlProbe::read_gpu_report),
             mux_enabled: self.read_switch("MUXSwitch"),
             intel_boost_enabled: self.read_switch("IntelBoostSwitch"),
+            bios_extras,
         })
     }
 
@@ -332,6 +369,23 @@ impl<T: WmiTransport> HardwareBackend for AuroraHardware<T> {
         decode_wmi_argr(r3)?;
         Ok(())
     }
+
+    fn set_touchpad_backlight(&self, enable: bool) -> Result<(), HwError> {
+        let res = self
+            .transport
+            .invoke_awcc("TouchpadBacklightStatus", encode_touchpad_backlight_set(enable))?;
+        decode_wmi_argr(res)?;
+        Ok(())
+    }
+
+    fn set_boot_sound(&self, enable: bool) -> Result<(), HwError> {
+        let res = self.transport.invoke_awcc(
+            "SystemSoundBootupAnimationStatus",
+            encode_boot_sound_set(enable),
+        )?;
+        decode_wmi_argr(res)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -355,8 +409,12 @@ mod tests {
                 | "IntelBoostSwitch"
                 | "MUXSwitch"
                 | "TccControl"
+                | "TouchpadBacklightStatus"
+                | "SystemSoundBootupAnimationStatus"
                     if !(method == "IntelBoostSwitch" && arg2 == 1)
                         && !(method == "MUXSwitch" && arg2 == 1)
+                        && !(method == "TouchpadBacklightStatus" && arg2 == 1)
+                        && !(method == "SystemSoundBootupAnimationStatus" && arg2 == 1)
                         && !(method == "TccControl" && matches!(arg2, 1 | 2 | 3)) =>
                 {
                     let name = match method {
@@ -366,6 +424,8 @@ mod tests {
                         "IntelBoostSwitch" => "IntelBoostSwitch",
                         "MUXSwitch" => "MUXSwitch",
                         "TccControl" => "TccControl",
+                        "TouchpadBacklightStatus" => "TouchpadBacklightStatus",
+                        "SystemSoundBootupAnimationStatus" => "SystemSoundBootupAnimationStatus",
                         _ => unreachable!(),
                     };
                     self.writes.lock().unwrap().push((name, arg2));
@@ -572,5 +632,40 @@ mod tests {
         let snap = hw.poll_snapshot().unwrap();
         assert_eq!(snap.fans[0].rpm, 1800);
         assert_eq!(snap.fans[0].percent, 30);
+    }
+
+    #[test]
+    fn test_bios_extras_poll_and_writes() {
+        let mut mock = ac16250_mock();
+        mock.awcc_responses.insert(("ReadChassisColor", 0), 3);
+        mock.awcc_responses
+            .insert(("ReadPlatformProperties", 0), 0x1234);
+        mock.awcc_responses
+            .insert(("TouchpadBacklightStatus", 1), 2);
+        mock.awcc_responses
+            .insert(("SystemSoundBootupAnimationStatus", 1), 1);
+
+        let hw = AuroraHardware::new_with_transport(mock, None).unwrap();
+        let snap = hw.poll_snapshot().unwrap();
+        assert_eq!(
+            snap.bios_extras,
+            Some(BiosExtras {
+                touchpad_backlight_enabled: Some(true),
+                boot_sound_enabled: Some(false),
+                chassis_color: Some(3),
+                platform_properties: Some(0x1234),
+            })
+        );
+
+        hw.set_touchpad_backlight(false).unwrap();
+        hw.set_boot_sound(true).unwrap();
+        let writes = hw.transport().writes.lock().unwrap();
+        assert_eq!(
+            writes.as_slice(),
+            &[
+                ("TouchpadBacklightStatus", (1 << 8) | 2),
+                ("SystemSoundBootupAnimationStatus", (2 << 8) | 2),
+            ]
+        );
     }
 }

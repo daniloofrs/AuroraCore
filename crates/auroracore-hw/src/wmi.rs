@@ -265,17 +265,19 @@ impl ComWmiTransport {
                 )
                 .map_err(|e| HwError::Wmi(format!("GetMethod({class_name}.{method}): {e}")))?;
 
-            let in_params_def = in_params_def
-                .ok_or_else(|| HwError::Wmi(format!("missing input params for {method}")))?;
-
-            let in_params = in_params_def
-                .SpawnInstance(0)
-                .map_err(|e| HwError::Wmi(format!("SpawnInstance({method}): {e}")))?;
-
-            let arg2_var = VARIANT::from(arg2 as i32);
-            in_params
-                .Put(&BSTR::from("arg2"), 0, &arg2_var, 0)
-                .map_err(|e| HwError::Wmi(format!("Put(arg2) on {method}: {e}")))?;
+            let in_params = match in_params_def {
+                Some(def) => {
+                    let instance = def
+                        .SpawnInstance(0)
+                        .map_err(|e| HwError::Wmi(format!("SpawnInstance({method}): {e}")))?;
+                    let arg2_var = VARIANT::from(arg2 as i32);
+                    instance
+                        .Put(&BSTR::from("arg2"), 0, &arg2_var, 0)
+                        .map_err(|e| HwError::Wmi(format!("Put(arg2) on {method}: {e}")))?;
+                    Some(instance)
+                }
+                None => None,
+            };
 
             let mut out_params: Option<IWbemClassObject> = None;
             services
@@ -284,7 +286,7 @@ impl ComWmiTransport {
                     &BSTR::from(method),
                     WBEM_GENERIC_FLAG_TYPE(0),
                     None,
-                    &in_params,
+                    in_params.as_ref(),
                     Some(&mut out_params),
                     None,
                 )

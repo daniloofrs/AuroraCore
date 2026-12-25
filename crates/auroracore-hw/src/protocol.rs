@@ -120,6 +120,16 @@ pub fn encode_intel_boost_set(enable: bool) -> u32 {
     encode_switch_set(enable)
 }
 
+/// Encodes `TouchpadBacklightStatus` `arg2` to enable or disable touchpad backlight.
+pub fn encode_touchpad_backlight_set(enable: bool) -> u32 {
+    encode_switch_set(enable)
+}
+
+/// Encodes `SystemSoundBootupAnimationStatus` `arg2` to enable or disable boot sound.
+pub fn encode_boot_sound_set(enable: bool) -> u32 {
+    encode_switch_set(enable)
+}
+
 /// Decodes `Thermal_Information(0x02)` control count by summing all 4 bytes of `argr`.
 pub fn decode_control_counts(argr: u32) -> u32 {
     argr.to_le_bytes().into_iter().map(u32::from).sum()
@@ -222,5 +232,9 @@ mod tests {
         assert_eq!(encode_mux_set(false), (1 << 8) | 2);
         assert_eq!(encode_intel_boost_set(true), (2 << 8) | 2);
         assert_eq!(encode_intel_boost_set(false), (1 << 8) | 2);
+        assert_eq!(encode_touchpad_backlight_set(true), (2 << 8) | 2);
+        assert_eq!(encode_touchpad_backlight_set(false), (1 << 8) | 2);
+        assert_eq!(encode_boot_sound_set(true), (2 << 8) | 2);
+        assert_eq!(encode_boot_sound_set(false), (1 << 8) | 2);
     }
 }

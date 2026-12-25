@@ -6,6 +6,7 @@ members = [
     "crates/auroracore-service",
     "crates/auroracore-cli",
     "crates/auroracore-tray",
+    "crates/auroracore-overlay",
 ]
 
 [workspace.package]

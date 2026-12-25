@@ -146,6 +146,32 @@ pub struct GpuReport {
     pub power_mw: u32,
 }
 
+/// Allowed clock offset range in MHz for a GPU clock domain.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuOcRange {
+    pub min_mhz: i32,
+    pub max_mhz: i32,
+}
+
+/// Current GPU clock/memory offset state and driver-reported ranges from NvAPI.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuOcState {
+    pub supported: bool,
+    pub core_offset_mhz: i32,
+    pub mem_offset_mhz: i32,
+    pub core_range: GpuOcRange,
+    pub mem_range: GpuOcRange,
+}
+
+/// Optional BIOS WMI extras from `AWCCWmiMethodFunction`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BiosExtras {
+    pub touchpad_backlight_enabled: Option<bool>,
+    pub boot_sound_enabled: Option<bool>,
+    pub chassis_color: Option<u32>,
+    pub platform_properties: Option<u32>,
+}
+
 /// Complete hardware telemetry snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HardwareSnapshot {
@@ -160,6 +186,8 @@ pub struct HardwareSnapshot {
     pub gpu: Option<GpuReport>,
     pub mux_enabled: Option<bool>,
     pub intel_boost_enabled: Option<bool>,
+    #[serde(default)]
+    pub bios_extras: Option<BiosExtras>,
 }
 
 /// Errors produced by hardware protocol encoding/decoding or WMI calls.
