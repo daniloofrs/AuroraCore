@@ -308,7 +308,7 @@ export function FanCurveEditor({
 
             {points.map((pt, idx) => (
               <g
-                key={`${idx}-${pt.temp_c}`}
+                key={idx}
                 style={{ cursor: "grab" }}
                 onPointerDown={(e) => {
                   e.currentTarget.ownerSVGElement?.setPointerCapture(e.pointerId);

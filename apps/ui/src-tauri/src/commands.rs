@@ -9,8 +9,15 @@ pub fn roundtrip_ipc_json(req: &IpcRequest) -> Result<IpcRequest, String> {
     serde_json::from_str::<IpcRequest>(&json).map_err(|e| format!("deserialize error: {e}"))
 }
 
-fn send_expect_ok(req: IpcRequest) -> Result<(), String> {
-    match send_request(&req).map_err(|e| format!("IPC error: {e}"))? {
+async fn send_blocking(req: IpcRequest) -> Result<IpcResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || send_request(&req))
+        .await
+        .map_err(|e| format!("IPC task join error: {e}"))?
+        .map_err(|e| format!("IPC error: {e}"))
+}
+
+async fn send_expect_ok(req: IpcRequest) -> Result<(), String> {
+    match send_blocking(req).await? {
         IpcResponse::Ok => Ok(()),
         IpcResponse::Error(msg) => Err(msg),
         other => Err(format!("unexpected IPC response: {other:?}")),
@@ -18,8 +25,8 @@ fn send_expect_ok(req: IpcRequest) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn get_status() -> Result<ServiceStatus, String> {
-    match send_request(&IpcRequest::GetStatus).map_err(|e| format!("IPC error: {e}"))? {
+pub async fn get_status() -> Result<ServiceStatus, String> {
+    match send_blocking(IpcRequest::GetStatus).await? {
         IpcResponse::Status(status) => Ok(status),
         IpcResponse::Error(msg) => Err(msg),
         other => Err(format!("unexpected IPC response: {other:?}")),
@@ -27,43 +34,43 @@ pub fn get_status() -> Result<ServiceStatus, String> {
 }
 
 #[tauri::command]
-pub fn set_thermal_mode(mode: ThermalMode) -> Result<(), String> {
-    send_expect_ok(IpcRequest::SetThermalMode(mode))
+pub async fn set_thermal_mode(mode: ThermalMode) -> Result<(), String> {
+    send_expect_ok(IpcRequest::SetThermalMode(mode)).await
 }
 
 #[tauri::command]
-pub fn toggle_gmode() -> Result<(), String> {
-    send_expect_ok(IpcRequest::ToggleGMode)
+pub async fn toggle_gmode() -> Result<(), String> {
+    send_expect_ok(IpcRequest::ToggleGMode).await
 }
 
 #[tauri::command]
-pub fn set_fan_config(entry: FanConfigEntry) -> Result<(), String> {
-    send_expect_ok(IpcRequest::SetFanConfig(entry))
+pub async fn set_fan_config(entry: FanConfigEntry) -> Result<(), String> {
+    send_expect_ok(IpcRequest::SetFanConfig(entry)).await
 }
 
 #[tauri::command]
-pub fn set_tcc_offset(offset: u8) -> Result<(), String> {
-    send_expect_ok(IpcRequest::SetTccOffset(offset))
+pub async fn set_tcc_offset(offset: u8) -> Result<(), String> {
+    send_expect_ok(IpcRequest::SetTccOffset(offset)).await
 }
 
 #[tauri::command]
-pub fn set_intel_boost(enabled: bool) -> Result<(), String> {
-    send_expect_ok(IpcRequest::SetIntelBoost(enabled))
+pub async fn set_intel_boost(enabled: bool) -> Result<(), String> {
+    send_expect_ok(IpcRequest::SetIntelBoost(enabled)).await
 }
 
 #[tauri::command]
-pub fn set_mux_switch(enabled: bool) -> Result<(), String> {
-    send_expect_ok(IpcRequest::SetMuxSwitch(enabled))
+pub async fn set_mux_switch(enabled: bool) -> Result<(), String> {
+    send_expect_ok(IpcRequest::SetMuxSwitch(enabled)).await
 }
 
 #[tauri::command]
-pub fn upsert_game_rule(rule: GameProfileRule) -> Result<(), String> {
-    send_expect_ok(IpcRequest::UpsertGameRule(rule))
+pub async fn upsert_game_rule(rule: GameProfileRule) -> Result<(), String> {
+    send_expect_ok(IpcRequest::UpsertGameRule(rule)).await
 }
 
 #[tauri::command]
-pub fn remove_game_rule(exe_name: String) -> Result<(), String> {
-    send_expect_ok(IpcRequest::RemoveGameRule(exe_name))
+pub async fn remove_game_rule(exe_name: String) -> Result<(), String> {
+    send_expect_ok(IpcRequest::RemoveGameRule(exe_name)).await
 }
 
 #[cfg(test)]
