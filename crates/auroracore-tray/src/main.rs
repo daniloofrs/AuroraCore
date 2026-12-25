@@ -133,7 +133,7 @@ unsafe fn handle_raw_input(lparam: LPARAM) {
         return;
     }
 
-    let mut buffer = vec![0u8; size as usize];
+    let mut buffer = vec![0u64; (size as usize).div_ceil(std::mem::size_of::<u64>())];
     let written = GetRawInputData(
         hraw,
         RID_INPUT,
@@ -141,11 +141,11 @@ unsafe fn handle_raw_input(lparam: LPARAM) {
         &mut size,
         header_size,
     );
-    if written == u32::MAX || (written as usize) < std::mem::size_of::<RAWINPUTHEADER>() {
+    if written == u32::MAX || (written as usize) < std::mem::size_of::<RAWINPUT>() {
         return;
     }
 
-    // SAFETY: `buffer` holds `written` bytes populated by `GetRawInputData`.
+    // SAFETY: `buffer` is `u64`-aligned (8-byte) and holds at least `size_of::<RAWINPUT>()` bytes.
     let raw = &*(buffer.as_ptr().cast::<RAWINPUT>());
     if raw.header.dwType != RIM_TYPEKEYBOARD.0 {
         return;
@@ -225,6 +225,9 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_DESTROY => {
             RUNNING.store(false, Ordering::SeqCst);
+            if let Ok(mut guard) = state().lock() {
+                guard.hwnd_raw = 0;
+            }
             let nid = NOTIFYICONDATAW {
                 cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: hwnd,

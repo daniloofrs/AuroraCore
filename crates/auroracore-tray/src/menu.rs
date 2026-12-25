@@ -59,25 +59,41 @@ pub fn build_menu_specs(
         MenuItemSpec {
             id: IDM_MODE_QUIET,
             label: "Quiet",
-            checked: !g_mode_active && active_mode == Some(ThermalMode::Quiet),
+            checked: !g_mode_active
+                && matches!(
+                    active_mode,
+                    Some(ThermalMode::Quiet | ThermalMode::UsttQuiet)
+                ),
             separator_before: false,
         },
         MenuItemSpec {
             id: IDM_MODE_BALANCED,
             label: "Balanced",
-            checked: !g_mode_active && active_mode == Some(ThermalMode::Balanced),
+            checked: !g_mode_active
+                && matches!(
+                    active_mode,
+                    Some(ThermalMode::Balanced | ThermalMode::UsttBalanced | ThermalMode::UsttCool)
+                ),
             separator_before: false,
         },
         MenuItemSpec {
             id: IDM_MODE_PERFORMANCE,
             label: "Performance",
-            checked: !g_mode_active && active_mode == Some(ThermalMode::Performance),
+            checked: !g_mode_active
+                && matches!(
+                    active_mode,
+                    Some(ThermalMode::Performance | ThermalMode::UsttPerformance)
+                ),
             separator_before: false,
         },
         MenuItemSpec {
             id: IDM_MODE_FULL_SPEED,
             label: "Full Speed",
-            checked: !g_mode_active && active_mode == Some(ThermalMode::FullSpeed),
+            checked: !g_mode_active
+                && matches!(
+                    active_mode,
+                    Some(ThermalMode::FullSpeed | ThermalMode::UsttFullSpeed)
+                ),
             separator_before: false,
         },
         MenuItemSpec {
@@ -251,6 +267,21 @@ mod tests {
             assert!(menu_action_from_id(spec.id).is_some());
         }
         assert_eq!(menu_action_from_id(99999), None);
+    }
+
+    #[test]
+    fn test_menu_specs_checks_ustt_modes() {
+        let specs = build_menu_specs(Some(ThermalMode::UsttBalanced), false);
+        assert!(specs.iter().any(|s| s.label == "Balanced" && s.checked));
+        assert!(!specs.iter().any(|s| s.label == "Performance" && s.checked));
+
+        let cool_specs = build_menu_specs(Some(ThermalMode::UsttCool), false);
+        assert!(cool_specs.iter().any(|s| s.label == "Balanced" && s.checked));
+
+        let perf_specs = build_menu_specs(Some(ThermalMode::UsttPerformance), false);
+        assert!(perf_specs
+            .iter()
+            .any(|s| s.label == "Performance" && s.checked));
     }
 
     #[test]
