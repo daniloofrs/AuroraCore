@@ -1,0 +1,17 @@
+[package]
+name = "auroracore-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+auroracore-hw = { path = "../auroracore-hw" }
+auroracore-ipc = { path = "../auroracore-ipc" }
+windows-service = "0.7"
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Power",
+    "Win32_System_SystemServices",
+    "Win32_UI_WindowsAndMessaging",
+] }
