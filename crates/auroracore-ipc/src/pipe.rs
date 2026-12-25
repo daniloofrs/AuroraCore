@@ -3,9 +3,10 @@ use crate::messages::{
 };
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, LocalFree,
@@ -15,13 +16,17 @@ use windows::Win32::Security::Authorization::{
 };
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FlushFileBuffers, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    CreateFileW, FlushFileBuffers, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW, PIPE_READMODE_BYTE,
-    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PeekNamedPipe, WaitNamedPipeW,
+    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+    PIPE_WAIT,
 };
+
+const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const PIPE_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// Production Named Pipe path served by the AuroraCore Windows Service.
 pub const PIPE_NAME: &str = r"\\.\pipe\auroracore-ipc";
@@ -66,7 +71,7 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
 
-fn create_pipe_instance(pipe_name: &str) -> io::Result<OwnedPipeHandle> {
+fn create_pipe_instance(pipe_name: &str, first_instance: bool) -> io::Result<OwnedPipeHandle> {
     let wide_name = to_wide_null(pipe_name);
     let wide_sddl = to_wide_null(PIPE_SDDL);
 
@@ -88,11 +93,17 @@ fn create_pipe_instance(pipe_name: &str) -> io::Result<OwnedPipeHandle> {
         bInheritHandle: false.into(),
     };
 
+    let open_mode = if first_instance {
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
+    } else {
+        PIPE_ACCESS_DUPLEX
+    };
+
     let handle = unsafe {
         CreateNamedPipeW(
             PCWSTR::from_raw(wide_name.as_ptr()),
-            PIPE_ACCESS_DUPLEX,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            open_mode,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
             MAX_IPC_FRAME_BYTES as u32,
             MAX_IPC_FRAME_BYTES as u32,
@@ -104,6 +115,77 @@ fn create_pipe_instance(pipe_name: &str) -> io::Result<OwnedPipeHandle> {
     OwnedPipeHandle::from_win32(handle)
 }
 
+fn read_bounded_frame_with_timeout(
+    pipe: &mut OwnedPipeHandle,
+    max_bytes: usize,
+    timeout: Duration,
+) -> io::Result<Vec<u8>> {
+    let deadline = Instant::now() + timeout;
+    let mut buf = Vec::new();
+    let mut scratch = [0u8; 4096];
+
+    loop {
+        let mut available = 0u32;
+        let peek = unsafe { PeekNamedPipe(pipe.raw(), None, 0, None, Some(&mut available), None) };
+        if let Err(err) = peek {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("pipe disconnected: {err}"),
+            ));
+        }
+
+        if available == 0 {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "IPC client frame read timed out",
+                ));
+            }
+            std::thread::sleep(PIPE_POLL_INTERVAL);
+            continue;
+        }
+
+        let remaining = max_bytes.saturating_add(1).saturating_sub(buf.len());
+        let to_read = (available as usize).min(remaining).min(scratch.len());
+        if to_read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("IPC frame exceeds maximum size of {max_bytes} bytes"),
+            ));
+        }
+
+        let n = pipe.0.read(&mut scratch[..to_read])?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "empty IPC frame",
+            ));
+        }
+        buf.extend_from_slice(&scratch[..n]);
+
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            if pos >= max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("IPC frame exceeds maximum size of {max_bytes} bytes"),
+                ));
+            }
+            buf.truncate(pos);
+            if buf.ends_with(b"\r") {
+                buf.pop();
+            }
+            return Ok(buf);
+        }
+
+        if buf.len() > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("IPC frame exceeds maximum size of {max_bytes} bytes"),
+            ));
+        }
+    }
+}
+
 /// Bounded, SDDL-secured Named Pipe server for `auroracore-ipc`.
 pub struct PipeServer {
     pipe_name: String,
@@ -113,7 +195,7 @@ pub struct PipeServer {
 impl PipeServer {
     /// Binds an initial Named Pipe instance at `pipe_name` with [`PIPE_SDDL`].
     pub fn bind(pipe_name: &str) -> io::Result<Self> {
-        let initial = create_pipe_instance(pipe_name)?;
+        let initial = create_pipe_instance(pipe_name, true)?;
         Ok(Self {
             pipe_name: pipe_name.to_string(),
             pending: Some(initial),
@@ -125,7 +207,7 @@ impl PipeServer {
     where
         F: FnMut(IpcRequest) -> IpcResponse,
     {
-        self.serve_instance(handler, false)
+        self.serve_instance(handler, false, CLIENT_READ_TIMEOUT)
     }
 
     /// Accepts one client connection, processes one request, writes the response, and disconnects cleanly.
@@ -136,16 +218,21 @@ impl PipeServer {
     where
         F: FnMut(IpcRequest) -> IpcResponse,
     {
-        self.serve_instance(handler, true)
+        self.serve_instance(handler, true, CLIENT_READ_TIMEOUT)
     }
 
-    fn serve_instance<F>(&mut self, mut handler: F, keep_listening: bool) -> io::Result<()>
+    fn serve_instance<F>(
+        &mut self,
+        mut handler: F,
+        keep_listening: bool,
+        read_timeout: Duration,
+    ) -> io::Result<()>
     where
         F: FnMut(IpcRequest) -> IpcResponse,
     {
         let mut pipe = match self.pending.take() {
             Some(handle) => handle,
-            None => create_pipe_instance(&self.pipe_name)?,
+            None => create_pipe_instance(&self.pipe_name, false)?,
         };
 
         let connect_res = unsafe { ConnectNamedPipe(pipe.raw(), None) };
@@ -156,10 +243,10 @@ impl PipeServer {
         }
 
         if keep_listening && self.pending.is_none() {
-            self.pending = Some(create_pipe_instance(&self.pipe_name)?);
+            self.pending = Some(create_pipe_instance(&self.pipe_name, false)?);
         }
 
-        let response = match read_bounded_frame(&mut pipe.0, MAX_IPC_FRAME_BYTES) {
+        let response = match read_bounded_frame_with_timeout(&mut pipe, MAX_IPC_FRAME_BYTES, read_timeout) {
             Ok(frame) => match serde_json::from_slice::<IpcRequest>(&frame) {
                 Ok(req) => handler(req),
                 Err(err) => IpcResponse::Error(format!("invalid IPC request JSON: {err}")),
@@ -280,6 +367,49 @@ mod tests {
             send_request_to_pipe(&pipe_name, &IpcRequest::ToggleGMode).unwrap(),
             IpcResponse::Ok
         ));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_named_pipe_rejects_duplicate_first_bind() {
+        let pipe_name = format!(r"\\.\pipe\auroracore-ipc-first-test-{}", std::process::id());
+        let _server = PipeServer::bind(&pipe_name).unwrap();
+        assert!(PipeServer::bind(&pipe_name).is_err());
+    }
+
+    #[test]
+    fn test_named_pipe_stalled_client_times_out_and_next_client_succeeds() {
+        use std::io::Write;
+        let pipe_name = format!(r"\\.\pipe\auroracore-ipc-stall-test-{}", std::process::id());
+        let mut server = PipeServer::bind(&pipe_name).unwrap();
+        let handle = std::thread::spawn(move || {
+            let _ = server.serve_instance(
+                |_| IpcResponse::Error("should time out".into()),
+                true,
+                Duration::from_millis(120),
+            );
+            server
+                .serve_instance(
+                    |req| match req {
+                        IpcRequest::Ping => IpcResponse::Pong,
+                        _ => IpcResponse::Error("unexpected".into()),
+                    },
+                    false,
+                    Duration::from_millis(500),
+                )
+                .unwrap();
+        });
+
+        std::thread::sleep(Duration::from_millis(40));
+        let wide_name = to_wide_null(&pipe_name);
+        let mut stalled = open_client_pipe(&wide_name).unwrap();
+        stalled.0.write_all(b"{\"cmd\":\"ping\"").unwrap();
+        stalled.0.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(220));
+        drop(stalled);
+
+        let resp = send_request_to_pipe(&pipe_name, &IpcRequest::Ping).unwrap();
+        assert!(matches!(resp, IpcResponse::Pong));
         handle.join().unwrap();
     }
 }
