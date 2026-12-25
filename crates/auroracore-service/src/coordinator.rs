@@ -338,6 +338,12 @@ impl<H: HardwareBackend> ServiceCoordinator<H> {
             guard.g_mode_prev_mode = None;
             guard.g_mode_active = false;
             guard.active_mode = target_mode;
+            if target_mode == ThermalMode::Custom {
+                for eval in guard.evaluators.values_mut() {
+                    eval.reset();
+                }
+                guard.fixed_applied.clear();
+            }
         }
 
         IpcResponse::Ok
@@ -778,5 +784,28 @@ mod tests {
             coord.backend().last_applied_mode(),
             Some(ThermalMode::UsttFullSpeed)
         );
+    }
+
+    #[test]
+    fn test_coordinator_g_mode_exit_to_custom_resets_evaluators() {
+        let coord = new_test_coordinator_in_custom_mode();
+        coord.tick(&[]);
+        assert_eq!(coord.backend().fan_offsets.lock().unwrap().len(), 1);
+
+        assert_eq!(
+            coord.handle_request(IpcRequest::ToggleGMode),
+            IpcResponse::Ok
+        );
+        assert_eq!(coord.active_mode(), ThermalMode::GMode);
+
+        assert_eq!(
+            coord.handle_request(IpcRequest::ToggleGMode),
+            IpcResponse::Ok
+        );
+        assert_eq!(coord.active_mode(), ThermalMode::Custom);
+
+        // Same temperature must re-apply offset because evaluators were reset on Custom restore.
+        coord.tick(&[]);
+        assert_eq!(coord.backend().fan_offsets.lock().unwrap().len(), 2);
     }
 }

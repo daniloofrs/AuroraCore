@@ -8,8 +8,12 @@ use auroracore_service::power::{is_currently_on_ac, PowerMonitor};
 use auroracore_service::process_watch::scan_running_exes;
 use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use windows::Win32::Foundation::{BOOL, FALSE, TRUE};
+use windows::Win32::System::Console::{
+    SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT,
+};
 use windows_service::service::{
     ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
 };
@@ -20,15 +24,31 @@ const SERVICE_NAME: &str = "AuroraCoreService";
 const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
 const TICK_INTERVAL: Duration = Duration::from_millis(1500);
 
+static CONSOLE_SHUTDOWN: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+
 define_windows_service!(ffi_service_main, service_main);
+
+unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
+    match ctrl_type {
+        CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT => {
+            if let Some(flag) = CONSOLE_SHUTDOWN.get() {
+                flag.store(true, Ordering::SeqCst);
+            }
+            TRUE
+        }
+        _ => FALSE,
+    }
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().any(|arg| arg == "--console") {
         let shutdown = Arc::new(AtomicBool::new(false));
-        let shutdown_signal = Arc::clone(&shutdown);
-        run_service(shutdown, move |state| {
+        let _ = CONSOLE_SHUTDOWN.set(Arc::clone(&shutdown));
+        unsafe {
+            let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), TRUE);
+        }
+        run_service(shutdown, |state| {
             eprintln!("[auroracore-service] state -> {state:?}");
-            let _ = &shutdown_signal;
         })?;
         return Ok(());
     }
