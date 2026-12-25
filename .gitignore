@@ -1,0 +1,14 @@
+# Reverse engineering workspace (local tools, decompiled proprietary dumps)
+.re-work/
+.superpowers/
+
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# IDE & OS
+.vscode/
+.idea/
+*.log
+Thumbs.db
+.DS_Store
