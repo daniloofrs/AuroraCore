@@ -4,6 +4,7 @@ members = [
     "crates/auroracore-hw",
     "crates/auroracore-ipc",
     "crates/auroracore-service",
+    "crates/auroracore-cli",
 ]
 
 [workspace.package]
